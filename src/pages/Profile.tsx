@@ -1,13 +1,41 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { MobileNav } from '@/components/MobileNav';
+import { DesktopHeader, MobileTopBar, MobileNav } from '@/components/MobileNav';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { supabase } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
-import { User, LogOut, Target, Activity, TrendingUp, Settings } from 'lucide-react';
+import {
+  DIETARY_PRESETS,
+  DietaryPreferenceId,
+  calculateMacrosForDiet,
+  resolveDietaryPreset,
+} from '@/lib/dietaryMacros';
+import {
+  User,
+  LogOut,
+  Target,
+  TrendingUp,
+  Settings,
+  SlidersHorizontal,
+  Scale,
+  Droplets,
+  CalendarCheck,
+  UtensilsCrossed,
+  CheckCircle2,
+  Bell,
+} from 'lucide-react';
+import {
+  getHydrationReminderSettings,
+  saveHydrationReminderSettings,
+  triggerImmediateHydrationReminder,
+  requestBrowserNotificationPermission,
+  HydrationReminderSettings,
+} from '@/lib/hydrationReminders';
 
-type Profile = {
+type ProfileData = {
+  id: string;
   email: string;
   age: number;
   sex: string;
@@ -20,18 +48,46 @@ type Profile = {
   protein_g: number;
   carbs_g: number;
   fat_g: number;
+  water_goal_ml?: number;
   goal: string;
   baseline_activity: string;
   exercise_frequency: string;
+  dietary_preferences?: string | null;
   current_streak_days: number;
   longest_streak_days: number;
   total_points: number;
 };
 
+type MealPlanData = {
+  id: string;
+  daily_target_calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  tolerance_percent: number;
+  plan_json?: {
+    meals_per_day?: number;
+    snacks_allowed?: boolean;
+    water_goal_ml?: number;
+    dietary_preference?: string;
+    dietary_notes?: string;
+  };
+};
+
 export default function Profile() {
   const navigate = useNavigate();
   const { toast } = useToast();
-  const [profile, setProfile] = useState<Profile | null>(null);
+  const [profile, setProfile] = useState<ProfileData | null>(null);
+  const [mealPlan, setMealPlan] = useState<MealPlanData | null>(null);
+  const [quickWeight, setQuickWeight] = useState<string>('');
+  const [quickWaterGoal, setQuickWaterGoal] = useState<string>('2500');
+  const [selectedDiet, setSelectedDiet] = useState<DietaryPreferenceId>('balanced');
+  const [dietaryNotes, setDietaryNotes] = useState<string>('');
+  const [updatingWeight, setUpdatingWeight] = useState(false);
+  const [updatingDiet, setUpdatingDiet] = useState(false);
+  const [reminderSettings, setReminderSettings] = useState<HydrationReminderSettings>(() =>
+    getHydrationReminderSettings()
+  );
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -41,16 +97,46 @@ export default function Profile() {
   const loadProfile = async () => {
     try {
       const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
+      const userId = user?.id || 'local-demo-user';
 
       const { data, error } = await supabase
         .from('profiles')
         .select('*')
-        .eq('id', user.id)
+        .eq('id', userId)
         .single();
 
       if (error) throw error;
-      setProfile(data);
+      const prof = data as ProfileData;
+      setProfile(prof);
+
+      if (prof?.weight_kg) {
+        setQuickWeight(String(prof.weight_kg));
+      }
+      if (prof?.water_goal_ml) {
+        setQuickWaterGoal(String(prof.water_goal_ml));
+      }
+
+      const preset = resolveDietaryPreset(prof?.dietary_preferences);
+      setSelectedDiet(preset.id);
+
+      if (prof?.dietary_preferences && prof.dietary_preferences.includes('—')) {
+        const parts = prof.dietary_preferences.split('—');
+        setDietaryNotes(parts.slice(1).join('—').trim());
+      }
+
+      const { data: planRow } = await (supabase as any)
+        .from('meal_plans')
+        .select('*')
+        .eq('user_id', userId)
+        .eq('is_active', true)
+        .single();
+
+      if (planRow) {
+        setMealPlan(planRow as MealPlanData);
+        if (planRow.plan_json?.dietary_notes && !dietaryNotes) {
+          setDietaryNotes(planRow.plan_json.dietary_notes);
+        }
+      }
     } catch (error: any) {
       toast({
         title: 'Error loading profile',
@@ -62,10 +148,175 @@ export default function Profile() {
     }
   };
 
+  const handleSelectDietaryPreference = async (dietId: DietaryPreferenceId, customNotes?: string) => {
+    if (!profile) return;
+    setSelectedDiet(dietId);
+    setUpdatingDiet(true);
+
+    try {
+      const targetCalories = profile.target_calories || 2250;
+      const { protein_g, carbs_g, fat_g, preset } = calculateMacrosForDiet(targetCalories, dietId);
+      const notesToSave = (customNotes !== undefined ? customNotes : dietaryNotes).trim();
+      const formattedPreference = notesToSave
+        ? `${preset.label} — ${notesToSave}`
+        : preset.label;
+
+      const updatedFields = {
+        dietary_preferences: formattedPreference,
+        protein_g,
+        carbs_g,
+        fat_g,
+      };
+
+      const { error } = await supabase
+        .from('profiles')
+        .update(updatedFields as any)
+        .eq('id', profile.id);
+
+      if (error) throw error;
+
+      const waterGoal = profile.water_goal_ml || 2500;
+      await (supabase as any).from('meal_plans').upsert(
+        {
+          id: mealPlan?.id || `${profile.id}-plan-active`,
+          user_id: profile.id,
+          is_active: true,
+          daily_target_calories: targetCalories,
+          protein_g,
+          carbs_g,
+          fat_g,
+          tolerance_percent: mealPlan?.tolerance_percent || 7,
+          plan_json: {
+            meals_per_day: 3,
+            snacks_allowed: true,
+            water_goal_ml: waterGoal,
+            dietary_preference: preset.id,
+            dietary_notes: notesToSave,
+          },
+        },
+        { onConflict: 'id' }
+      );
+
+      setProfile({ ...profile, ...updatedFields });
+
+      toast({
+        title: `${preset.label} macro goals applied`,
+        description: `Daily targets adjusted to ${protein_g}g Protein · ${carbs_g}g Carbs · ${fat_g}g Fat (${targetCalories} kcal).`,
+      });
+    } catch (error: any) {
+      toast({
+        title: 'Could not update dietary preference',
+        description: error.message,
+        variant: 'destructive',
+      });
+    } finally {
+      setUpdatingDiet(false);
+    }
+  };
+
+  const handleQuickWeightUpdate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile) return;
+    const newWeight = parseFloat(quickWeight);
+    const newWaterGoal = Math.min(Math.max(parseInt(quickWaterGoal, 10) || 2500, 1000), 6000);
+
+    if (isNaN(newWeight) || newWeight < 30 || newWeight > 300) {
+      toast({
+        title: 'Invalid weight',
+        description: 'Please enter a valid weight between 30 kg and 300 kg.',
+        variant: 'destructive',
+      });
+      return;
+    }
+
+    setUpdatingWeight(true);
+    try {
+      const heightM = (profile.height_cm || 175) / 100;
+      const newBmi = Number((newWeight / (heightM * heightM)).toFixed(1));
+      const age = profile.age || 29;
+      let bmr = 10 * newWeight + 6.25 * (profile.height_cm || 175) - 5 * age + 5;
+      if (profile.sex === 'female') {
+        bmr = 10 * newWeight + 6.25 * (profile.height_cm || 175) - 5 * age - 161;
+      }
+
+      const activityFactors: Record<string, number> = {
+        sedentary: 1.2,
+        mild: 1.375,
+        moderate: 1.55,
+        heavy: 1.725,
+        very_heavy: 1.9,
+      };
+      const tdee = Math.round(bmr * (activityFactors[profile.baseline_activity] || 1.55));
+      let targetCalories = tdee;
+      if (profile.goal === 'lose_weight') targetCalories = tdee - 300;
+      if (profile.goal === 'gain_weight') targetCalories = tdee + 300;
+
+      // Respect the active dietary preference when recalculating macros!
+      const { protein_g: proteinG, carbs_g: carbsG, fat_g: fatG, preset } = calculateMacrosForDiet(
+        targetCalories,
+        selectedDiet
+      );
+
+      const updatedFields = {
+        weight_kg: newWeight,
+        bmi: newBmi,
+        bmr: Math.round(bmr),
+        tdee,
+        target_calories: targetCalories,
+        protein_g: proteinG,
+        carbs_g: carbsG,
+        fat_g: fatG,
+        water_goal_ml: newWaterGoal,
+      };
+
+      const { error } = await supabase
+        .from('profiles')
+        .update(updatedFields as any)
+        .eq('id', profile.id);
+
+      if (error) throw error;
+
+      await (supabase as any).from('meal_plans').upsert(
+        {
+          id: mealPlan?.id || `${profile.id}-plan-active`,
+          user_id: profile.id,
+          is_active: true,
+          daily_target_calories: targetCalories,
+          protein_g: proteinG,
+          carbs_g: carbsG,
+          fat_g: fatG,
+          tolerance_percent: mealPlan?.tolerance_percent || 7,
+          plan_json: {
+            meals_per_day: 3,
+            snacks_allowed: true,
+            water_goal_ml: newWaterGoal,
+            dietary_preference: preset.id,
+            dietary_notes: dietaryNotes.trim(),
+          },
+        },
+        { onConflict: 'id' }
+      );
+
+      setProfile({ ...profile, ...updatedFields });
+      toast({
+        title: 'Biometrics & macro targets updated',
+        description: `Weight logged at ${newWeight} kg. ${preset.label} targets set to ${targetCalories} kcal (${proteinG}g P / ${carbsG}g C / ${fatG}g F).`,
+      });
+    } catch (error: any) {
+      toast({
+        title: 'Update failed',
+        description: error.message,
+        variant: 'destructive',
+      });
+    } finally {
+      setUpdatingWeight(false);
+    }
+  };
+
   const handleLogout = async () => {
     try {
       await supabase.auth.signOut();
-      navigate('/');
+      navigate('/auth');
     } catch (error: any) {
       toast({
         title: 'Error signing out',
@@ -77,197 +328,483 @@ export default function Profile() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-gradient-hero flex items-center justify-center pb-24">
-        <div className="animate-pulse text-primary text-xl">Loading...</div>
+      <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-background">
+        <DesktopHeader />
+        <MobileTopBar title="Profile & Targets" />
+        <div className="max-w-6xl w-full mx-auto px-4 md:px-8 py-8 space-y-6">
+          <div className="h-8 w-48 bg-muted animate-pulse rounded-md" />
+          <div className="grid md:grid-cols-2 gap-6">
+            <div className="h-56 bg-card border border-border rounded-xl animate-pulse" />
+            <div className="h-56 bg-card border border-border rounded-xl animate-pulse" />
+          </div>
+        </div>
+        <MobileNav />
       </div>
     );
   }
 
   if (!profile) {
-    return (
-      <div className="min-h-screen bg-gradient-hero flex items-center justify-center pb-24 p-4">
-        <Card className="max-w-md">
-          <CardContent className="pt-6">
-            <p className="text-center text-muted-foreground mb-4">
-              Unable to load your profile.
-            </p>
-            <Button onClick={() => navigate('/dashboard')} className="w-full">
-              Return to Dashboard
-            </Button>
-          </CardContent>
-        </Card>
-      </div>
-    );
+    return null;
   }
 
   const getGoalText = (goal: string) => {
     const goals: { [key: string]: string } = {
-      lose_weight: 'Lose Weight',
-      gain_weight: 'Gain Weight',
-      maintain: 'Maintain Weight',
+      lose_weight: 'Fat Loss (-300 kcal/day)',
+      gain_weight: 'Lean Mass Gain (+300 kcal/day)',
+      maintain: 'Weight Maintenance',
       recomposition: 'Body Recomposition',
-      custom: 'Custom Goal'
+      custom: 'Custom Goal',
     };
-    return goals[goal] || goal;
+    return goals[goal] || goal || 'Not specified';
   };
 
   const getActivityText = (activity: string) => {
     const activities: { [key: string]: string } = {
       sedentary: 'Sedentary',
-      mild: 'Mild Exercise',
-      moderate: 'Moderate Exercise',
-      heavy: 'Heavy Exercise',
-      very_heavy: 'Very Heavy Exercise'
+      mild: 'Lightly Active',
+      moderate: 'Moderately Active',
+      heavy: 'Very Active',
+      very_heavy: 'Extra Active',
     };
-    return activities[activity] || activity;
+    return activities[activity] || activity || 'Moderate';
   };
 
+  const targetCal = profile.target_calories || 2250;
+  const tolerancePct = mealPlan?.tolerance_percent || 7;
+  const minOpt = Math.round(targetCal * (1 - tolerancePct / 100));
+  const maxOpt = Math.round(targetCal * (1 + tolerancePct / 100));
+  const activePreset = resolveDietaryPreset(selectedDiet);
+
   return (
-    <div className="min-h-screen bg-gradient-hero pb-24">
-      <div className="bg-gradient-primary text-white p-6 shadow-strong">
-        <h1 className="text-2xl font-bold mb-1">Profile</h1>
-        <p className="text-white/90 text-sm">{profile.email}</p>
-      </div>
+    <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-background pb-20 md:pb-12">
+      <DesktopHeader />
+      <MobileTopBar title="Profile & Targets" subtitle={profile.email} />
 
-      <div className="p-4 space-y-4 max-w-screen-xl mx-auto">
-        {/* Personal Info */}
-        <Card className="shadow-strong">
-          <CardHeader>
-            <CardTitle className="text-lg flex items-center gap-2">
-              <User className="w-5 h-5 text-primary" />
-              Personal Information
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <p className="text-sm text-muted-foreground">Age</p>
-                <p className="font-semibold">{profile.age} years</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">Sex</p>
-                <p className="font-semibold capitalize">{profile.sex.replace('_', ' ')}</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">Height</p>
-                <p className="font-semibold">{profile.height_cm} cm</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">Weight</p>
-                <p className="font-semibold">{profile.weight_kg} kg</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
+      <main className="max-w-6xl w-full mx-auto px-4 md:px-8 pt-4 md:pt-6 space-y-5 overflow-x-hidden">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-border pb-4 min-w-0">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-muted-foreground truncate">{profile.email}</p>
+            <h1 className="text-xl sm:text-2xl font-bold text-foreground mt-0.5">
+              Metabolic Profile & Dietary Preferences
+            </h1>
+          </div>
 
-        {/* Metrics */}
-        <Card className="shadow-strong">
-          <CardHeader>
-            <CardTitle className="text-lg flex items-center gap-2">
-              <TrendingUp className="w-5 h-5 text-primary" />
-              Your Metrics
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="grid grid-cols-2 gap-4">
-              <div>
-                <p className="text-sm text-muted-foreground">BMI</p>
-                <p className="font-semibold text-primary">{profile.bmi.toFixed(1)}</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">BMR</p>
-                <p className="font-semibold">{profile.bmr} kcal</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">TDEE</p>
-                <p className="font-semibold">{profile.tdee} kcal</p>
-              </div>
-              <div>
-                <p className="text-sm text-muted-foreground">Target</p>
-                <p className="font-semibold text-accent">{profile.target_calories} kcal</p>
-              </div>
-            </div>
-            <div className="pt-2 border-t">
-              <p className="text-sm text-muted-foreground mb-2">Daily Macros</p>
-              <div className="flex justify-between text-sm">
-                <span>Protein: <strong className="text-primary">{profile.protein_g}g</strong></span>
-                <span>Carbs: <strong className="text-orange-600">{profile.carbs_g}g</strong></span>
-                <span>Fat: <strong className="text-blue-600">{profile.fat_g}g</strong></span>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Goal & Activity */}
-        <Card className="shadow-strong">
-          <CardHeader>
-            <CardTitle className="text-lg flex items-center gap-2">
-              <Target className="w-5 h-5 text-primary" />
-              Goal & Activity
-            </CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div>
-              <p className="text-sm text-muted-foreground">Current Goal</p>
-              <p className="font-semibold">{getGoalText(profile.goal)}</p>
-            </div>
-            <div>
-              <p className="text-sm text-muted-foreground">Activity Level</p>
-              <p className="font-semibold">{getActivityText(profile.baseline_activity)}</p>
-            </div>
-            <div>
-              <p className="text-sm text-muted-foreground">Exercise Frequency</p>
-              <p className="font-semibold capitalize">{profile.exercise_frequency}</p>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Stats */}
-        <Card className="shadow-strong">
-          <CardHeader>
-            <CardTitle className="text-lg flex items-center gap-2">
-              <Activity className="w-5 h-5 text-primary" />
-              Stats & Achievements
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-3 gap-4 text-center">
-              <div>
-                <p className="text-2xl font-bold text-primary">{profile.current_streak_days}</p>
-                <p className="text-xs text-muted-foreground">Current Streak</p>
-              </div>
-              <div>
-                <p className="text-2xl font-bold text-accent">{profile.longest_streak_days}</p>
-                <p className="text-xs text-muted-foreground">Best Streak</p>
-              </div>
-              <div>
-                <p className="text-2xl font-bold text-orange-600">{profile.total_points}</p>
-                <p className="text-xs text-muted-foreground">Total Points</p>
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* Actions */}
-        <div className="space-y-3">
           <Button
             variant="outline"
-            className="w-full h-12"
-            onClick={() => navigate('/admin')}
+            size="sm"
+            onClick={() => navigate('/onboarding')}
+            className="h-9 text-xs font-medium self-start sm:self-auto shrink-0"
           >
-            <Settings className="w-4 h-4 mr-2" />
-            Admin Settings
-          </Button>
-          <Button
-            variant="destructive"
-            className="w-full h-12"
-            onClick={handleLogout}
-          >
-            <LogOut className="w-4 h-4 mr-2" />
-            Sign Out
+            <SlidersHorizontal className="w-3.5 h-3.5 mr-1.5" />
+            Full Calibration Wizard
           </Button>
         </div>
-      </div>
+
+        {/* Full-Width Dietary Preferences & Automatic Macro Split Selector */}
+        <Card className="border border-border shadow-soft min-w-0 overflow-hidden">
+          <CardHeader className="pb-3 border-b border-border">
+            <div className="flex flex-wrap items-center justify-between gap-2 min-w-0">
+              <div className="min-w-0">
+                <CardTitle className="text-base font-semibold flex items-center gap-2">
+                  <UtensilsCrossed className="w-4 h-4 text-primary shrink-0" />
+                  <span>Dietary Preferences & Automatic Macro Split</span>
+                </CardTitle>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Select a dietary protocol below to automatically recalibrate your daily Protein, Carbohydrate, and Fat gram targets
+                </p>
+              </div>
+              <span className="text-xs font-mono tabular-nums font-semibold text-primary shrink-0">
+                Active: {activePreset.label} ({Math.round(activePreset.ratios.protein * 100)}P / {Math.round(activePreset.ratios.carbs * 100)}C / {Math.round(activePreset.ratios.fat * 100)}F)
+              </span>
+            </div>
+          </CardHeader>
+          <CardContent className="pt-4 space-y-4 min-w-0">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {DIETARY_PRESETS.map((preset) => {
+                const isSelected = selectedDiet === preset.id;
+                const preview = calculateMacrosForDiet(targetCal, preset.id);
+                const pPct = Math.round(preset.ratios.protein * 100);
+                const cPct = Math.round(preset.ratios.carbs * 100);
+                const fPct = Math.round(preset.ratios.fat * 100);
+
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={updatingDiet}
+                    onClick={() => handleSelectDietaryPreference(preset.id)}
+                    className={`p-3 rounded-xl border text-left transition-all flex flex-col justify-between gap-2 min-w-0 ${
+                      isSelected
+                        ? 'border-primary bg-primary/5 shadow-soft'
+                        : 'border-border bg-card hover:bg-secondary/50'
+                    }`}
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-xs font-bold text-foreground truncate">
+                          {preset.label}
+                        </span>
+                        {isSelected && (
+                          <CheckCircle2 className="w-3.5 h-3.5 text-primary shrink-0" />
+                        )}
+                      </div>
+                      <p className="text-[11px] text-muted-foreground line-clamp-2 leading-snug">
+                        {preset.shortDesc}
+                      </p>
+                    </div>
+
+                    <div className="pt-1.5 border-t border-border/60 space-y-0.5 font-mono tabular-nums">
+                      <div className="text-[10px] text-muted-foreground">
+                        {pPct}% P · {cPct}% C · {fPct}% F
+                      </div>
+                      <div className="text-[11px] font-semibold text-foreground truncate">
+                        {preview.protein_g}g P · {preview.carbs_g}g C · {preview.fat_g}g F
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Optional Custom Dietary Restrictions / Allergies Note */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSelectDietaryPreference(selectedDiet, dietaryNotes);
+              }}
+              className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-border"
+            >
+              <Input
+                placeholder="Optional dietary restrictions or allergies (e.g., gluten-free, dairy-free, nut allergy)..."
+                value={dietaryNotes}
+                onChange={(e) => setDietaryNotes(e.target.value)}
+                className="h-9 text-xs flex-1 min-w-0"
+              />
+              <Button
+                type="submit"
+                variant="outline"
+                size="sm"
+                disabled={updatingDiet}
+                className="h-9 px-4 text-xs font-semibold shrink-0"
+              >
+                Save Dietary Notes
+              </Button>
+            </form>
+          </CardContent>
+        </Card>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 w-full min-w-0">
+          {/* Expenditure & Daily Macros */}
+          <Card className="border border-border shadow-soft min-w-0 overflow-hidden">
+            <CardHeader className="pb-3 border-b border-border">
+              <CardTitle className="text-base font-semibold flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-primary shrink-0" />
+                Energy Expenditure & Daily Macro Targets
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-4 space-y-4 text-sm">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">Resting (BMR)</p>
+                  <p className="font-mono tabular-nums font-semibold mt-0.5 truncate">{profile.bmr} kcal</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">Maintenance (TDEE)</p>
+                  <p className="font-mono tabular-nums font-semibold mt-0.5 truncate">{profile.tdee} kcal</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">Daily Target</p>
+                  <p className="font-mono tabular-nums font-bold text-primary mt-0.5 truncate">
+                    {profile.target_calories} kcal
+                  </p>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-border">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <p className="text-xs text-muted-foreground">
+                    Daily Macro Prescription ({activePreset.label})
+                  </p>
+                  <span className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                    {Math.round(activePreset.ratios.protein * 100)}% / {Math.round(activePreset.ratios.carbs * 100)}% / {Math.round(activePreset.ratios.fat * 100)}%
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-2 font-mono tabular-nums text-xs">
+                  <div className="p-2.5 rounded-lg bg-secondary/50 border border-border min-w-0">
+                    <span className="text-muted-foreground block font-sans truncate">Protein</span>
+                    <strong className="text-sm text-foreground">{profile.protein_g}g</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-secondary/50 border border-border min-w-0">
+                    <span className="text-muted-foreground block font-sans truncate">Carbs</span>
+                    <strong className="text-sm text-foreground">{profile.carbs_g}g</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-secondary/50 border border-border min-w-0">
+                    <span className="text-muted-foreground block font-sans truncate">Fat</span>
+                    <strong className="text-sm text-foreground">{profile.fat_g}g</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-secondary/50 border border-border min-w-0">
+                    <span className="text-muted-foreground block font-sans truncate">Water</span>
+                    <strong className="text-sm text-blue-600">{profile.water_goal_ml || 2500}ml</strong>
+                  </div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Biometrics + Quick Weight & Water Goal Check-In */}
+          <Card className="border border-border shadow-soft min-w-0 overflow-hidden">
+            <CardHeader className="pb-3 border-b border-border">
+              <CardTitle className="text-base font-semibold flex items-center gap-2">
+                <User className="w-4 h-4 text-primary shrink-0" />
+                Biometrics & Hydration Calibration
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-4 space-y-4 text-sm">
+              <div className="grid grid-cols-3 gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">Age</p>
+                  <p className="font-mono tabular-nums font-semibold mt-0.5 truncate">{profile.age || '—'} yrs</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">Height</p>
+                  <p className="font-mono tabular-nums font-semibold mt-0.5 truncate">{profile.height_cm || '—'} cm</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs text-muted-foreground truncate">BMI</p>
+                  <p className="font-mono tabular-nums font-bold text-primary mt-0.5 truncate">
+                    {Number(profile.bmi || 0).toFixed(1)}
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={handleQuickWeightUpdate} className="pt-3 border-t border-border space-y-2.5">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="space-y-1">
+                    <label htmlFor="quick-weight" className="text-xs text-muted-foreground flex items-center gap-1">
+                      <Scale className="w-3.5 h-3.5 text-primary" />
+                      <span>Weight (kg)</span>
+                    </label>
+                    <Input
+                      id="quick-weight"
+                      type="number"
+                      step="0.1"
+                      min={30}
+                      max={300}
+                      value={quickWeight}
+                      onChange={(e) => setQuickWeight(e.target.value)}
+                      className="h-9 font-mono tabular-nums text-sm"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="quick-water" className="text-xs text-muted-foreground flex items-center gap-1">
+                      <Droplets className="w-3.5 h-3.5 text-blue-600" />
+                      <span>Water Goal (ml)</span>
+                    </label>
+                    <Input
+                      id="quick-water"
+                      type="number"
+                      step="250"
+                      min={1000}
+                      max={6000}
+                      value={quickWaterGoal}
+                      onChange={(e) => setQuickWaterGoal(e.target.value)}
+                      className="h-9 font-mono tabular-nums text-sm"
+                    />
+                  </div>
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  disabled={updatingWeight}
+                  className="w-full h-9 bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold"
+                >
+                  {updatingWeight ? 'Updating...' : 'Save Weight & Hydration Targets'}
+                </Button>
+              </form>
+
+              {/* Hydration Reminder Schedule & Push Settings */}
+              <div className="pt-3 border-t border-border space-y-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-foreground flex items-center gap-1.5">
+                    <Bell className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Hydration Reminder Schedule</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !reminderSettings.enabled;
+                      const updated = saveHydrationReminderSettings({ enabled: next });
+                      setReminderSettings(updated);
+                      toast({
+                        title: next ? 'Hydration reminders enabled' : 'Hydration reminders paused',
+                        description: next
+                          ? `Reminding every ${updated.intervalMinutes} mins (${updated.startHour}:00–${updated.endHour}:00).`
+                          : 'Scheduled hydration reminders are paused.',
+                      });
+                    }}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium border transition-colors ${
+                      reminderSettings.enabled
+                        ? 'bg-blue-600/10 text-blue-600 border-blue-600/30'
+                        : 'bg-secondary text-muted-foreground border-border'
+                    }`}
+                  >
+                    {reminderSettings.enabled ? 'Active' : 'Paused'}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1">
+                    <span className="text-muted-foreground mr-1">Cadence:</span>
+                    {([30, 60, 90, 120] as const).map((mins) => (
+                      <button
+                        key={mins}
+                        type="button"
+                        onClick={() => {
+                          const updated = saveHydrationReminderSettings({
+                            enabled: true,
+                            intervalMinutes: mins,
+                          });
+                          setReminderSettings(updated);
+                          toast({
+                            title: `Reminder interval set to ${mins} mins`,
+                            description: 'Your hydration schedule has been updated.',
+                          });
+                        }}
+                        className={`px-2 py-0.5 rounded font-mono tabular-nums text-[11px] transition-colors ${
+                          reminderSettings.intervalMinutes === mins && reminderSettings.enabled
+                            ? 'bg-blue-600 text-white font-semibold'
+                            : 'bg-secondary text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {mins === 120 ? '2h' : `${mins}m`}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const perm = await requestBrowserNotificationPermission();
+                        setReminderSettings(getHydrationReminderSettings());
+                        toast({
+                          title:
+                            perm === 'granted'
+                              ? 'Browser Push Enabled'
+                              : 'Local Toast Reminders Active',
+                          description:
+                            perm === 'granted'
+                              ? 'Native push notifications and in-app water log toasts are active.'
+                              : 'Interactive local toast reminders are active.',
+                        });
+                      }}
+                      className="px-2 py-0.5 rounded text-[11px] font-medium border border-border bg-secondary/50 hover:border-blue-600 text-foreground transition-colors"
+                    >
+                      {reminderSettings.browserPushEnabled ? 'Push Ready' : 'Enable Push'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => triggerImmediateHydrationReminder()}
+                      className="px-2 py-0.5 rounded text-[11px] font-medium border border-blue-600/35 text-blue-600 hover:bg-blue-600/10 transition-colors"
+                    >
+                      Test Alert
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Active Meal Plan Allocation & Tolerance Window */}
+          <Card className="border border-border shadow-soft min-w-0 overflow-hidden">
+            <CardHeader className="pb-3 border-b border-border">
+              <CardTitle className="text-base font-semibold flex items-center gap-2">
+                <CalendarCheck className="w-4 h-4 text-primary shrink-0" />
+                Active Meal Plan & Slot Allocation
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-4 space-y-3 text-xs">
+              <div className="flex items-center justify-between py-1 border-b border-border">
+                <span className="text-muted-foreground">Optimal Daily Calorie Window (±{tolerancePct}%)</span>
+                <span className="font-mono tabular-nums font-semibold text-foreground">
+                  {minOpt} – {maxOpt} kcal
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 pt-1 font-mono tabular-nums">
+                <div className="p-2.5 rounded-lg bg-secondary/40 border border-border">
+                  <span className="font-sans text-muted-foreground block">Breakfast (25%)</span>
+                  <strong className="text-foreground">~{Math.round(targetCal * 0.25)} kcal · {Math.round(profile.protein_g * 0.25)}g P</strong>
+                </div>
+                <div className="p-2.5 rounded-lg bg-secondary/40 border border-border">
+                  <span className="font-sans text-muted-foreground block">Lunch (35%)</span>
+                  <strong className="text-foreground">~{Math.round(targetCal * 0.35)} kcal · {Math.round(profile.protein_g * 0.35)}g P</strong>
+                </div>
+                <div className="p-2.5 rounded-lg bg-secondary/40 border border-border">
+                  <span className="font-sans text-muted-foreground block">Dinner (30%)</span>
+                  <strong className="text-foreground">~{Math.round(targetCal * 0.3)} kcal · {Math.round(profile.protein_g * 0.3)}g P</strong>
+                </div>
+                <div className="p-2.5 rounded-lg bg-secondary/40 border border-border">
+                  <span className="font-sans text-muted-foreground block">Snack (10%)</span>
+                  <strong className="text-foreground">~{Math.round(targetCal * 0.1)} kcal · {Math.round(profile.protein_g * 0.1)}g P</strong>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Training Protocol & Account Actions */}
+          <Card className="border border-border shadow-soft flex flex-col justify-between min-w-0 overflow-hidden">
+            <CardHeader className="pb-3 border-b border-border">
+              <CardTitle className="text-base font-semibold flex items-center gap-2">
+                <Target className="w-4 h-4 text-primary shrink-0" />
+                Protocol & Account Settings
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="pt-4 space-y-4 text-sm">
+              <div className="space-y-2 text-xs">
+                <div className="flex justify-between gap-3 py-1 border-b border-border">
+                  <span className="text-muted-foreground">Primary Goal</span>
+                  <span className="font-medium text-foreground text-right">{getGoalText(profile.goal)}</span>
+                </div>
+                <div className="flex justify-between gap-3 py-1 border-b border-border">
+                  <span className="text-muted-foreground">Dietary Preference</span>
+                  <span className="font-medium text-primary text-right">
+                    {profile.dietary_preferences || activePreset.label}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-3 py-1 border-b border-border">
+                  <span className="text-muted-foreground">Activity Multiplier</span>
+                  <span className="font-medium text-foreground text-right">{getActivityText(profile.baseline_activity)}</span>
+                </div>
+                <div className="flex justify-between gap-3 py-1">
+                  <span className="text-muted-foreground">Consistency Record</span>
+                  <span className="font-mono tabular-nums font-semibold text-foreground text-right">
+                    {profile.current_streak_days || 0}d active · {profile.longest_streak_days || 0}d best · {profile.total_points || 0} pts
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                <Button
+                  variant="outline"
+                  className="flex-1 h-9 text-xs whitespace-nowrap"
+                  onClick={() => navigate('/admin')}
+                >
+                  <Settings className="w-3.5 h-3.5 mr-1.5" />
+                  System Status
+                </Button>
+                <Button
+                  variant="destructive"
+                  className="flex-1 h-9 text-xs whitespace-nowrap"
+                  onClick={handleLogout}
+                >
+                  <LogOut className="w-3.5 h-3.5 mr-1.5" />
+                  Switch Account / Sign Out
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+        </div>
+      </main>
 
       <MobileNav />
     </div>

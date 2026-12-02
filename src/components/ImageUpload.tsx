@@ -1,8 +1,8 @@
 import { useState, useRef, useEffect } from 'react';
-import { Camera, Upload, X, Loader2, Sparkles, RotateCcw } from 'lucide-react';
+import { Camera, Upload, X, Loader2, Image as ImageIcon } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
-import { cn } from '@/lib/utils';
+import heroNutrition from '@/assets/hero-nutrition.jpg';
 
 interface ImageUploadProps {
   onAnalyze: (imageFile: File) => void;
@@ -15,16 +15,16 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
   const [isCameraMode, setIsCameraMode] = useState<boolean>(false);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [cameraError, setCameraError] = useState<string>('');
-  
+  const [loadingSample, setLoadingSample] = useState<boolean>(false);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  // Cleanup stream when component unmounts or camera mode changes
   useEffect(() => {
     return () => {
       if (stream) {
-        stream.getTracks().forEach(track => track.stop());
+        stream.getTracks().forEach((track) => track.stop());
       }
     };
   }, [stream]);
@@ -37,6 +37,20 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
     }
   };
 
+  const handleLoadSampleMeal = async () => {
+    setLoadingSample(true);
+    try {
+      const response = await fetch(heroNutrition);
+      const blob = await response.blob();
+      const file = new File([blob], 'sample-meal-plate.jpg', { type: blob.type || 'image/jpeg' });
+      handleFileSelect(file);
+    } catch (err) {
+      console.error('Failed to load sample image:', err);
+    } finally {
+      setLoadingSample(false);
+    }
+  };
+
   const handleUploadClick = () => {
     fileInputRef.current?.click();
   };
@@ -44,43 +58,40 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
   const startCamera = async () => {
     setCameraError('');
     setIsCameraMode(true);
-    
+
     try {
-      // Enhanced constraints for mobile optimization
       const constraints = {
         video: {
-          facingMode: 'environment', // Use back camera for food photos
+          facingMode: 'environment',
           width: { ideal: 1280, max: 1920 },
           height: { ideal: 720, max: 1080 },
-          aspectRatio: { ideal: 16/9 }
-        }
+          aspectRatio: { ideal: 16 / 9 },
+        },
       };
 
-      // Fallback for older mobile browsers
       let mediaStream;
       try {
         mediaStream = await navigator.mediaDevices.getUserMedia(constraints);
-      } catch (constraintError) {
-        // Fallback with simpler constraints for older devices
+      } catch {
         mediaStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment' }
+          video: { facingMode: 'environment' },
         });
       }
-      
+
       setStream(mediaStream);
-      
+
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
-        // Ensure video plays on mobile
         videoRef.current.play().catch(console.error);
       }
-    } catch (error) {
+    } catch (error: any) {
       console.error('Camera access error:', error);
-      const errorMessage = error.name === 'NotAllowedError' 
-        ? 'Camera access denied. Please allow camera permissions in your browser settings and refresh the page.'
-        : error.name === 'NotFoundError'
-        ? 'No camera found on this device.'
-        : 'Unable to access camera. Please try again or use the upload option.';
+      const errorMessage =
+        error.name === 'NotAllowedError'
+          ? 'Camera access denied. Allow camera permissions in your browser settings or upload an image file.'
+          : error.name === 'NotFoundError'
+          ? 'No camera detected on this device. Please use the upload option instead.'
+          : 'Unable to access camera. Please upload a photo from your device.';
       setCameraError(errorMessage);
       setIsCameraMode(false);
     }
@@ -88,7 +99,7 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
 
   const stopCamera = () => {
     if (stream) {
-      stream.getTracks().forEach(track => track.stop());
+      stream.getTracks().forEach((track) => track.stop());
       setStream(null);
     }
     setIsCameraMode(false);
@@ -100,26 +111,26 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
       const video = videoRef.current;
       const canvas = canvasRef.current;
       const context = canvas.getContext('2d');
-      
+
       if (context) {
-        // Set canvas size to video dimensions for better quality
         canvas.width = video.videoWidth || 1280;
         canvas.height = video.videoHeight || 720;
-        
-        // Draw the video frame to canvas
         context.drawImage(video, 0, 0, canvas.width, canvas.height);
-        
-        // Convert to blob with optimized settings for mobile
-        canvas.toBlob((blob) => {
-          if (blob) {
-            const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const file = new File([blob], `camera-capture-${timestamp}.jpg`, { 
-              type: 'image/jpeg' 
-            });
-            handleFileSelect(file);
-            stopCamera();
-          }
-        }, 'image/jpeg', 0.85); // Slightly lower quality for better mobile performance
+
+        canvas.toBlob(
+          (blob) => {
+            if (blob) {
+              const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+              const file = new File([blob], `camera-capture-${timestamp}.jpg`, {
+                type: 'image/jpeg',
+              });
+              handleFileSelect(file);
+              stopCamera();
+            }
+          },
+          'image/jpeg',
+          0.88
+        );
       }
     }
   };
@@ -138,60 +149,44 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
     }
   };
 
-  // Camera view - Mobile optimized
   if (isCameraMode) {
     return (
-      <div className="w-full max-w-2xl mx-auto px-4 space-y-4">
-        <Card className="overflow-hidden shadow-strong border-primary/20 border-2">
+      <div className="w-full max-w-2xl mx-auto space-y-4">
+        <Card className="overflow-hidden border border-border shadow-medium">
           <div className="relative bg-black">
             <video
               ref={videoRef}
               autoPlay
               playsInline
               muted
-              className="w-full h-64 sm:h-80 object-cover touch-none"
+              className="w-full h-72 sm:h-96 object-cover touch-none"
             />
             <canvas ref={canvasRef} className="hidden" />
-            
-            {/* Mobile-friendly camera controls overlay */}
-            <div className="absolute bottom-4 left-1/2 transform -translate-x-1/2">
+
+            <div className="absolute bottom-5 left-1/2 -translate-x-1/2">
               <Button
                 onClick={capturePhoto}
                 disabled={!!cameraError}
                 size="lg"
-                className="bg-white/90 hover:bg-white text-black font-bold w-16 h-16 rounded-full p-0 shadow-lg hover:shadow-xl transition-all duration-300 backdrop-blur-sm border-4 border-white/50"
+                className="bg-white hover:bg-white/90 text-slate-900 font-semibold w-14 h-14 rounded-full p-0 shadow-medium border-4 border-white/40"
               >
-                <Camera className="w-8 h-8" />
+                <Camera className="w-6 h-6" />
               </Button>
             </div>
-            
-            {/* Close button for mobile */}
+
             <Button
               onClick={stopCamera}
               size="sm"
               variant="secondary"
-              className="absolute top-4 right-4 w-10 h-10 rounded-full p-0 bg-white/90 hover:bg-white text-black shadow-lg backdrop-blur-sm"
+              className="absolute top-4 right-4 w-9 h-9 rounded-full p-0 bg-black/60 hover:bg-black/80 text-white"
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </Button>
-            
-            {cameraError && (
-              <div className="absolute inset-0 flex items-center justify-center bg-black/80 p-4">
-                <div className="text-center text-white max-w-sm">
-                  <p className="text-sm mb-4 leading-relaxed">{cameraError}</p>
-                  <Button onClick={stopCamera} variant="outline" size="sm">
-                    <X className="w-4 h-4 mr-2" />
-                    Close Camera
-                  </Button>
-                </div>
-              </div>
-            )}
           </div>
-          
-          {/* Mobile-friendly instruction text */}
-          <div className="p-4 sm:p-6 bg-gradient-card">
-            <p className="text-center text-sm sm:text-base text-muted-foreground">
-              Position your food in the camera view and tap the capture button
+
+          <div className="p-4 bg-card text-center">
+            <p className="text-xs text-muted-foreground">
+              Frame the entire plate from directly above for the most accurate gram estimation
             </p>
           </div>
         </Card>
@@ -200,84 +195,106 @@ export const ImageUpload = ({ onAnalyze, isAnalyzing }: ImageUploadProps) => {
   }
 
   return (
-    <div className="w-full max-w-2xl mx-auto px-4 sm:px-0 space-y-6 sm:space-y-8">
+    <div className="w-full max-w-2xl mx-auto space-y-6">
+      {cameraError && (
+        <div className="p-3.5 rounded-xl bg-destructive/10 border border-destructive/20 text-xs text-destructive flex items-center justify-between">
+          <span>{cameraError}</span>
+          <button onClick={() => setCameraError('')} className="ml-3 font-semibold underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {!selectedImage ? (
-        <Card className="border-2 border-dashed border-primary/30 hover:border-primary transition-all duration-300 bg-gradient-card shadow-medium hover:shadow-strong">
-          <div className="p-6 sm:p-10 text-center space-y-6 sm:space-y-8">
-            {/* Mobile-optimized CTA Buttons */}
-            <div className="space-y-4 sm:grid sm:grid-cols-2 sm:gap-6 sm:space-y-0">
+        <Card className="border border-border bg-card shadow-soft">
+          <div className="p-6 sm:p-10 space-y-6">
+            <div className="text-center space-y-1.5">
+              <h2 className="text-lg font-semibold text-foreground">
+                Capture or Upload Meal Photo
+              </h2>
+              <p className="text-sm text-muted-foreground max-w-md mx-auto">
+                Include the full plate in good lighting. We identify each food component and estimate portion weights in grams.
+              </p>
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-4">
               <Button
                 size="lg"
                 onClick={startCamera}
-                className="group bg-gradient-cta hover:shadow-glow text-white font-bold text-lg sm:text-xl w-full px-6 py-6 sm:px-8 sm:py-8 h-auto rounded-2xl transition-all duration-300 active:scale-95 sm:hover:scale-105 shadow-strong flex-col space-y-2 sm:space-y-3 min-h-[120px] touch-manipulation"
+                className="bg-primary hover:bg-primary/90 text-primary-foreground font-semibold h-28 rounded-xl flex-col gap-2.5 shadow-soft"
               >
-                <Camera className="w-10 h-10 sm:w-12 sm:h-12 group-hover:scale-110 transition-transform" />
-                <span>Take Photo</span>
+                <Camera className="w-6 h-6" />
+                <span>Use Camera</span>
               </Button>
               <Button
                 variant="outline"
                 size="lg"
                 onClick={handleUploadClick}
-                className="group font-bold text-lg sm:text-xl w-full px-6 py-6 sm:px-8 sm:py-8 h-auto rounded-2xl border-2 border-primary hover:bg-primary hover:text-primary-foreground transition-all duration-300 active:scale-95 sm:hover:scale-105 shadow-medium flex-col space-y-2 sm:space-y-3 min-h-[120px] touch-manipulation"
+                className="font-semibold h-28 rounded-xl border-border hover:bg-secondary flex-col gap-2.5"
               >
-                <Upload className="w-10 h-10 sm:w-12 sm:h-12 group-hover:scale-110 transition-transform" />
-                <span>Upload Photo</span>
+                <Upload className="w-6 h-6 text-primary" />
+                <span>Upload Image File</span>
               </Button>
             </div>
-            <div className="text-center">
-              <p className="text-base sm:text-lg text-muted-foreground max-w-md mx-auto leading-relaxed px-2">
-                Capture or upload a photo of your meal for instant, AI-powered nutrition analysis
-              </p>
+
+            <div className="pt-4 border-t border-border flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-muted-foreground">
+              <span>Supported formats: JPEG, PNG, WebP, HEIC</span>
+              <button
+                type="button"
+                onClick={handleLoadSampleMeal}
+                disabled={loadingSample}
+                className="inline-flex items-center gap-1.5 font-medium text-primary hover:underline"
+              >
+                <ImageIcon className="w-3.5 h-3.5" />
+                <span>{loadingSample ? 'Loading sample...' : 'Load Sample Plate Photo'}</span>
+              </button>
             </div>
           </div>
         </Card>
       ) : (
-        <Card className="overflow-hidden shadow-strong border-primary/20 border-2">
-          <div className="relative">
+        <Card className="overflow-hidden border border-border bg-card shadow-medium">
+          <div className="relative bg-muted">
             <img
               src={previewUrl}
-              alt="Selected meal"
+              alt="Selected meal plate"
+              referrerPolicy="no-referrer"
               className="w-full h-64 sm:h-80 object-cover"
             />
             <Button
               variant="secondary"
               size="sm"
               onClick={handleRemoveImage}
-              className="absolute top-3 right-3 sm:top-4 sm:right-4 h-10 w-10 rounded-full p-0 hover:bg-destructive hover:text-destructive-foreground shadow-medium backdrop-blur-sm bg-white/90 touch-manipulation"
+              className="absolute top-3 right-3 h-9 w-9 rounded-full p-0 bg-black/65 hover:bg-black/80 text-white border-0"
               disabled={isAnalyzing}
             >
-              <X className="w-5 h-5" />
+              <X className="w-4 h-4" />
             </Button>
-            <div className="absolute bottom-3 left-3 sm:bottom-4 sm:left-4 bg-white/90 backdrop-blur-sm rounded-xl px-3 py-2 sm:px-4 shadow-medium">
-              <p className="text-xs sm:text-sm font-medium text-foreground">Ready to analyze!</p>
-            </div>
           </div>
-          <div className="p-4 sm:p-6 space-y-4 sm:space-y-6 bg-gradient-card">
-            <p className="text-base sm:text-lg text-muted-foreground text-center leading-relaxed px-2">
-              Perfect! Now let's analyze the nutritional content of your meal.
-            </p>
+          <div className="p-5 sm:p-6 space-y-4">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>File: {selectedImage.name}</span>
+              <span className="font-mono tabular-nums">
+                {Math.round(selectedImage.size / 1024)} KB
+              </span>
+            </div>
             <Button
               onClick={handleAnalyze}
               disabled={isAnalyzing}
-              className="w-full bg-gradient-cta hover:shadow-glow text-white font-bold text-lg sm:text-xl px-6 py-5 sm:px-8 sm:py-6 h-auto rounded-xl transition-all duration-300 active:scale-95 sm:hover:scale-105 shadow-strong touch-manipulation"
+              className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-semibold h-12 rounded-xl"
             >
               {isAnalyzing ? (
                 <>
-                  <Loader2 className="w-5 h-5 sm:w-6 sm:h-6 mr-3 animate-spin" />
-                  Analyzing Your Meal...
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  Quantifying Portions & Macros...
                 </>
               ) : (
-                <>
-                  <Sparkles className="w-5 h-5 sm:w-6 sm:h-6 mr-3" />
-                  Analyze Nutrition Now
-                </>
+                'Analyze Plate Nutrition'
               )}
             </Button>
           </div>
         </Card>
       )}
 
-      {/* Hidden file input for upload - Mobile optimized */}
       <input
         ref={fileInputRef}
         type="file"

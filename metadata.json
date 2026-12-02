@@ -1,0 +1,10 @@
+{
+  "name": "CalorieWise - Instant Meal Nutrition Analysis",
+  "description": "Upload or capture a photo of your meal and get instant nutrition analysis. Track protein, carbs, fat and calories with AI-powered food recognition.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

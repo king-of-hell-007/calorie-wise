@@ -13,6 +13,7 @@ import Progress from "./pages/Progress";
 import Badges from "./pages/Badges";
 import Profile from "./pages/Profile";
 import NotFound from "./pages/NotFound";
+import { HydrationReminderHost } from "./components/HydrationReminderHost";
 
 const queryClient = new QueryClient();
 
@@ -22,6 +23,7 @@ const App = () => (
       <Toaster />
       <Sonner />
       <BrowserRouter>
+        <HydrationReminderHost />
         <Routes>
           <Route path="/" element={<Index />} />
           <Route path="/auth" element={<Auth />} />
