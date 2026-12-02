@@ -1,9 +1,57 @@
 import { createClient } from '@supabase/supabase-js';
 import { format, subDays } from 'date-fns';
 import type { Database } from './types';
+import {
+  computeSevenDayTargetMetrics,
+  shouldUnlockBadge,
+  generateUuidV4,
+} from '@/lib/nutritionRules';
+
+export const RETIRED_SUPABASE_PROJECT_ID = 'txgkydpwdsdaxfzztwyz';
+export const EXPECTED_SUPABASE_PROJECT_ID = 'rsjdfnracserzrxrlyzw';
+export const EXPECTED_SUPABASE_URL = `https://${EXPECTED_SUPABASE_PROJECT_ID}.supabase.co`;
+
+export function isRetiredSupabaseUrl(url?: string | null): boolean {
+  if (!url) return false;
+  try {
+    return new URL(url.trim()).host === `${RETIRED_SUPABASE_PROJECT_ID}.supabase.co`;
+  } catch {
+    return false;
+  }
+}
+
+const SUPABASE_URL: string = String(
+  (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_SUPABASE_URL : '') || ''
+).trim();
+const SUPABASE_ANON_KEY: string = String(
+  (typeof import.meta.env !== 'undefined'
+    ? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY || import.meta.env.VITE_SUPABASE_ANON_KEY
+    : '') || ''
+).trim();
+
+const RETIRED_DETECTED = isRetiredSupabaseUrl(SUPABASE_URL);
+
+export const isSupabaseConfigured: boolean = Boolean(
+  SUPABASE_URL.startsWith('https://') && SUPABASE_ANON_KEY.length > 20 && !RETIRED_DETECTED
+);
+
+export const supabaseConfigSummary = {
+  mode: isSupabaseConfigured ? ('supabase' as const) : ('local' as const),
+  retiredProjectDetected: RETIRED_DETECTED,
+  expectedHost: `${EXPECTED_SUPABASE_PROJECT_ID}.supabase.co`,
+  urlHost: SUPABASE_URL.startsWith('https://')
+    ? (() => {
+        try {
+          return new URL(SUPABASE_URL).host;
+        } catch {
+          return null;
+        }
+      })()
+    : null,
+};
 
 export const DEFAULT_USER = {
-  id: 'local-demo-user',
+  id: '00000000-0000-4000-8000-000000000001',
   email: 'alex@caloriewise.app',
 };
 
@@ -143,7 +191,7 @@ function createDefaultProfileForUser(userId: string, email: string) {
 
 function createDefaultMealPlanForUser(userId: string) {
   return {
-    id: `${userId}-plan-active`,
+    id: generateUuidV4(),
     user_id: userId,
     created_at: new Date().toISOString(),
     is_active: true,
@@ -836,6 +884,12 @@ function initMockData() {
   }
 }
 
+type PendingMutation =
+  | { type: 'insert'; payload: any }
+  | { type: 'upsert'; payload: any; options?: { onConflict?: string } }
+  | { type: 'update'; values: any }
+  | { type: 'delete' };
+
 class MockQueryBuilder {
   private table: string;
   private filters: Array<(row: any) => boolean> = [];
@@ -843,23 +897,39 @@ class MockQueryBuilder {
   private orderAsc = true;
   private limitCount: number | null = null;
   private isSingle = false;
+  private isMaybeSingle = false;
   private countExact = false;
-  private pendingResult: { data: any; error: any; count?: number } | null = null;
+  private headOnly = false;
+  private mutation: PendingMutation | null = null;
 
   constructor(table: string) {
     this.table = table;
     initMockData();
   }
 
-  select(_columns = '*', options?: { count?: string }) {
+  select(_columns = '*', options?: { count?: string; head?: boolean }) {
     if (options?.count === 'exact') {
       this.countExact = true;
+    }
+    if (options?.head) {
+      this.headOnly = true;
     }
     return this;
   }
 
   eq(field: string, value: any) {
     this.filters.push((row) => row[field] === value);
+    return this;
+  }
+
+  neq(field: string, value: any) {
+    this.filters.push((row) => row[field] !== value);
+    return this;
+  }
+
+  in(field: string, values: any[]) {
+    const set = new Set(values);
+    this.filters.push((row) => set.has(row[field]));
     return this;
   }
 
@@ -889,80 +959,33 @@ class MockQueryBuilder {
     return this;
   }
 
+  maybeSingle() {
+    this.isMaybeSingle = true;
+    return this;
+  }
+
   insert(payload: any) {
-    const rows = getStore<any[]>(this.table, []);
-    const items = Array.isArray(payload) ? payload : [payload];
-    const inserted = items.map((item) => ({
-      id: item.id || `${this.table}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      created_at: item.created_at || new Date().toISOString(),
-      ...item,
-    }));
-    setStore(this.table, [...rows, ...inserted]);
-    this.pendingResult = { data: Array.isArray(payload) ? inserted : inserted[0], error: null };
+    this.mutation = { type: 'insert', payload };
     return this;
   }
 
   upsert(payload: any, options?: { onConflict?: string }) {
-    const rows = getStore<any[]>(this.table, []);
-    const conflictKey = options?.onConflict || 'id';
-    const items = Array.isArray(payload) ? payload : [payload];
-    const updatedRows = [...rows];
-
-    for (const item of items) {
-      const idx = updatedRows.findIndex((r) => r[conflictKey] === item[conflictKey]);
-      if (idx >= 0) {
-        updatedRows[idx] = { ...updatedRows[idx], ...item, updated_at: new Date().toISOString() };
-      } else {
-        updatedRows.push({
-          ...(this.table === 'profiles'
-            ? createDefaultProfileForUser(item.id || `${this.table}-${Date.now()}`, item.email || DEFAULT_USER.email)
-            : {}),
-          id: item.id || `${this.table}-${Date.now()}`,
-          created_at: new Date().toISOString(),
-          ...item,
-        });
-      }
-    }
-
-    setStore(this.table, updatedRows);
-    this.pendingResult = { data: items, error: null };
+    this.mutation = { type: 'upsert', payload, options };
     return this;
   }
 
   update(values: any) {
-    const rows = getStore<any[]>(this.table, []);
-    const updated = rows.map((row) => {
-      if (this.filters.every((fn) => fn(row))) {
-        return { ...row, ...values, updated_at: new Date().toISOString() };
-      }
-      return row;
-    });
-    setStore(this.table, updated);
-    this.pendingResult = { data: updated, error: null };
+    this.mutation = { type: 'update', values };
     return this;
   }
 
   delete() {
-    const rows = getStore<any[]>(this.table, []);
-    const remaining = rows.filter((row) => !this.filters.every((fn) => fn(row)));
-    setStore(this.table, remaining);
-    this.pendingResult = { data: null, error: null };
+    this.mutation = { type: 'delete' };
     return this;
   }
 
-  private execute() {
-    if (this.pendingResult) {
-      if (this.table === 'profiles' || this.table === 'admin_api_keys' || this.table === 'meal_plans') {
-        const rows = getStore<any[]>(this.table, []);
-        const filtered = rows.filter((r) => this.filters.every((fn) => fn(r)));
-        return { data: this.isSingle ? filtered[0] ?? null : filtered, error: null };
-      }
-      return this.pendingResult;
-    }
-
-    const rows = getStore<any[]>(this.table, []);
-    let result = rows.filter((row) => this.filters.every((fn) => fn(row)));
-
+  private applySortAndLimit(rows: any[]) {
+    let result = [...rows];
     if (this.orderField) {
       const field = this.orderField;
       const asc = this.orderAsc;
@@ -972,15 +995,129 @@ class MockQueryBuilder {
         return 0;
       });
     }
-
-    const count = result.length;
     if (this.limitCount !== null) {
       result = result.slice(0, this.limitCount);
     }
+    return result;
+  }
 
-    if (this.isSingle) {
-      if (!result[0] && this.table === 'profiles') {
-        const fallbackProfile = rows[0] || createDefaultProfileForUser(DEFAULT_USER.id, DEFAULT_USER.email);
+  private execute() {
+    const rows = getStore<any[]>(this.table, []);
+
+    if (this.mutation) {
+      if (this.mutation.type === 'insert') {
+        const items = Array.isArray(this.mutation.payload)
+          ? this.mutation.payload
+          : [this.mutation.payload];
+        const inserted = items.map((item) => ({
+          id: item.id || generateUuidV4(),
+          created_at: item.created_at || new Date().toISOString(),
+          ...item,
+        }));
+        setStore(this.table, [...rows, ...inserted]);
+        const data = this.isSingle || this.isMaybeSingle
+          ? inserted[0] ?? null
+          : Array.isArray(this.mutation.payload)
+          ? inserted
+          : inserted[0];
+        return { data, error: null };
+      }
+
+      if (this.mutation.type === 'upsert') {
+        const conflictKey = this.mutation.options?.onConflict || 'id';
+        const items = Array.isArray(this.mutation.payload)
+          ? this.mutation.payload
+          : [this.mutation.payload];
+        const updatedRows = [...rows];
+        const affected: any[] = [];
+
+        for (const item of items) {
+          const idx =
+            item[conflictKey] !== undefined
+              ? updatedRows.findIndex((r) => r[conflictKey] === item[conflictKey])
+              : -1;
+          if (idx >= 0) {
+            const nextRow = {
+              ...updatedRows[idx],
+              ...item,
+              updated_at: new Date().toISOString(),
+            };
+            updatedRows[idx] = nextRow;
+            affected.push(nextRow);
+          } else {
+            const newRow = {
+              ...(this.table === 'profiles'
+                ? createDefaultProfileForUser(
+                    item.id || generateUuidV4(),
+                    item.email || DEFAULT_USER.email
+                  )
+                : {}),
+              id: item.id || generateUuidV4(),
+              created_at: new Date().toISOString(),
+              ...item,
+            };
+            updatedRows.push(newRow);
+            affected.push(newRow);
+          }
+        }
+
+        setStore(this.table, updatedRows);
+        return {
+          data: this.isSingle || this.isMaybeSingle ? affected[0] ?? null : affected,
+          error: null,
+        };
+      }
+
+      if (this.mutation.type === 'update') {
+        const updateValues = this.mutation.values;
+        const affected: any[] = [];
+        const updated = rows.map((row) => {
+          if (this.filters.every((fn) => fn(row))) {
+            const nextRow = {
+              ...row,
+              ...updateValues,
+              updated_at: new Date().toISOString(),
+            };
+            affected.push(nextRow);
+            return nextRow;
+          }
+          return row;
+        });
+        setStore(this.table, updated);
+        return {
+          data: this.isSingle || this.isMaybeSingle ? affected[0] ?? null : affected,
+          error: null,
+        };
+      }
+
+      if (this.mutation.type === 'delete') {
+        const removed: any[] = [];
+        const remaining = rows.filter((row) => {
+          const matched = this.filters.every((fn) => fn(row));
+          if (matched) removed.push(row);
+          return !matched;
+        });
+        setStore(this.table, remaining);
+        return {
+          data: this.isSingle || this.isMaybeSingle ? removed[0] ?? null : removed,
+          error: null,
+        };
+      }
+    }
+
+    const matched = rows.filter((row) => this.filters.every((fn) => fn(row)));
+    const count = matched.length;
+
+    if (this.headOnly) {
+      return { data: null, error: null, ...(this.countExact ? { count } : {}) };
+    }
+
+    const result = this.applySortAndLimit(matched);
+
+    if (this.isSingle || this.isMaybeSingle) {
+      if (!result[0] && this.isSingle && this.table === 'profiles') {
+        const fallbackProfile =
+          rows[0] || createDefaultProfileForUser(DEFAULT_USER.id, DEFAULT_USER.email);
         return { data: fallbackProfile, error: null };
       }
       return { data: result[0] ?? null, error: null };
@@ -997,7 +1134,7 @@ class MockQueryBuilder {
   }
 }
 
-function createMockSupabaseClient() {
+export function createMockSupabaseClient() {
   initMockData();
   const listeners = new Set<(event: string, session: any) => void>();
 
@@ -1042,7 +1179,7 @@ function createMockSupabaseClient() {
         const existing = profiles.find((p) => p.email?.toLowerCase() === cleanEmail);
         const user = existing
           ? { id: existing.id, email: existing.email }
-          : { id: `user-${Date.now()}`, email: cleanEmail };
+          : { id: generateUuidV4(), email: cleanEmail };
 
         ensureUserProvisioned(user);
         setStore('active_user', user);
@@ -1056,7 +1193,7 @@ function createMockSupabaseClient() {
         const existing = profiles.find((p) => p.email?.toLowerCase() === cleanEmail);
         const user = existing
           ? { id: existing.id, email: existing.email }
-          : { id: `user-${cleanEmail.replace(/[^a-z0-9]/g, '') || 'demo'}`, email: cleanEmail };
+          : { id: generateUuidV4(), email: cleanEmail };
 
         ensureUserProvisioned(user);
         setStore('active_user', user);
@@ -1099,104 +1236,35 @@ function createMockSupabaseClient() {
           const pointsHistory = getStore<any[]>('points_history', []);
           const meals = getStore<any[]>('meal_entries', []).filter((m) => m.user_id === user.id);
           const waterLogs = getStore<any[]>('water_logs', []).filter((w) => w.user_id === user.id);
+          const mealPlans = getStore<any[]>('meal_plans', []).filter(
+            (mp) => mp.user_id === user.id && mp.is_active
+          );
           const profiles = getStore<any[]>('profiles', []);
           const profileIdx = profiles.findIndex((p) => p.id === user.id);
           const profile = profileIdx >= 0 ? profiles[profileIdx] : null;
+          const tolerancePercent = mealPlans[0]?.tolerance_percent ?? 7;
 
-          const todayLocal = format(new Date(), 'yyyy-MM-dd');
-          const todayMeals = meals.filter(
-            (m) => m.created_at && format(new Date(m.created_at), 'yyyy-MM-dd') === todayLocal
+          const evalCtx = { meals, waterLogs, profile, tolerancePercent };
+          const metrics = computeSevenDayTargetMetrics(evalCtx);
+
+          const unlockedIds = new Set(
+            userBadges.filter((ub) => ub.user_id === user.id).map((ub) => ub.badge_id)
           );
-          const todayProtein = todayMeals.reduce((sum, m) => sum + (m.total_protein || 0), 0);
-          const todayWaterMl = waterLogs
-            .filter((w) => w.created_at && format(new Date(w.created_at), 'yyyy-MM-dd') === todayLocal)
-            .reduce((sum, w) => sum + (w.amount_ml || 0), 0);
-
-          const uniqueLoggedDays = new Set(
-            meals
-              .filter((m) => m.created_at)
-              .map((m) => format(new Date(m.created_at), 'yyyy-MM-dd'))
-          );
-
-          // Check if 7 consecutive days each have >= 3 meals
-          let hasPerfectWeek = false;
-          let consecutive3MealDays = 0;
-
-          // Check 7-day calorie target streak & 7-day water target streak
-          const targetCal = profile?.target_calories || 2250;
-          const minCalTarget = Math.round(targetCal * 0.9);
-          const maxCalTarget = Math.round(targetCal * 1.1);
-          const waterGoal = profile?.water_goal_ml || 2500;
-
-          let calorieTargetDays = 0;
-          let waterTargetDays = 0;
-
-          for (let i = 0; i < 7; i++) {
-            const dStr = format(subDays(new Date(), i), 'yyyy-MM-dd');
-            const dayMeals = meals.filter(
-              (m) => m.created_at && format(new Date(m.created_at), 'yyyy-MM-dd') === dStr
-            );
-            const dayCal = dayMeals.reduce((sum, m) => sum + (m.total_calories || 0), 0);
-            const dayWater = waterLogs
-              .filter((w) => w.created_at && format(new Date(w.created_at), 'yyyy-MM-dd') === dStr)
-              .reduce((sum, w) => sum + (w.amount_ml || 0), 0);
-
-            if (dayMeals.length >= 3) {
-              consecutive3MealDays += 1;
-            }
-            if (dayCal >= minCalTarget && dayCal <= maxCalTarget) {
-              calorieTargetDays += 1;
-            }
-            if (dayWater >= waterGoal) {
-              waterTargetDays += 1;
-            }
-          }
-          if (consecutive3MealDays >= 7) {
-            hasPerfectWeek = true;
-          }
-
-          const unlockedIds = new Set(userBadges.filter((ub) => ub.user_id === user.id).map((ub) => ub.badge_id));
           const newlyUnlocked: any[] = [];
           let addedPoints = 0;
 
           for (const badge of badges) {
             if (unlockedIds.has(badge.id)) continue;
-            const rule = badge.rule_json || {};
-            let shouldUnlock = false;
-
-            if (rule.type === 'meal_count' && meals.length >= (rule.count || 1)) {
-              shouldUnlock = true;
-            } else if (rule.type === 'streak' && (profile?.current_streak_days || 0) >= (rule.days || 5)) {
-              shouldUnlock = true;
-            } else if (rule.type === 'daily_macro' && rule.macro === 'protein' && profile?.protein_g && todayProtein >= profile.protein_g) {
-              shouldUnlock = true;
-            } else if (rule.type === 'daily_flag' && rule.flag === 'low_sugar' && todayMeals.length > 0) {
-              const hasHighSugar = todayMeals.some((m) =>
-                Array.isArray(m.analyzer_json?.flags) && m.analyzer_json.flags.includes('high_sugar')
-              );
-              if (!hasHighSugar) shouldUnlock = true;
-            } else if (rule.type === 'consistency' && uniqueLoggedDays.size >= (rule.days || 30)) {
-              shouldUnlock = true;
-            } else if (rule.type === 'perfect_week' && hasPerfectWeek) {
-              shouldUnlock = true;
-            } else if (rule.type === 'daily_water' && todayWaterMl >= (profile?.water_goal_ml || rule.target_ml || 2500)) {
-              shouldUnlock = true;
-            } else if (rule.type === 'calorie_target_streak' && calorieTargetDays >= (rule.days || 7)) {
-              shouldUnlock = true;
-            } else if (rule.type === 'water_target_streak' && waterTargetDays >= (rule.days || 7)) {
-              shouldUnlock = true;
-            }
-
-            if (shouldUnlock) {
+            if (shouldUnlockBadge(badge, evalCtx, metrics)) {
               const nowIso = new Date().toISOString();
               userBadges.push({
-                id: `ub-${Date.now()}-${badge.id}`,
+                id: generateUuidV4(),
                 user_id: user.id,
                 badge_id: badge.id,
                 unlocked_at: nowIso,
               });
               pointsHistory.push({
-                id: `ph-${Date.now()}-${badge.id}`,
+                id: generateUuidV4(),
                 user_id: user.id,
                 points: badge.points || 10,
                 reason: `Unlocked badge: ${badge.name}`,
@@ -1229,8 +1297,8 @@ function createMockSupabaseClient() {
               success: true,
               newlyUnlocked,
               count: newlyUnlocked.length,
-              calorieTargetDays,
-              waterTargetDays,
+              calorieTargetDays: metrics.calorieTargetDays,
+              waterTargetDays: metrics.waterTargetDays,
             },
             error: null,
           };
@@ -1242,5 +1310,231 @@ function createMockSupabaseClient() {
   };
 }
 
-export const supabase: ReturnType<typeof createClient<Database>> =
-  createMockSupabaseClient() as any;
+/**
+ * Fallback badge evaluation directly against real Supabase tables if Edge Functions are not yet deployed.
+ */
+async function evaluateBadgesViaSupabaseTables(
+  client: ReturnType<typeof createClient<Database>>
+) {
+  const {
+    data: { user },
+  } = await client.auth.getUser();
+  if (!user) {
+    return {
+      data: { success: true, newlyUnlocked: [], count: 0, calorieTargetDays: 0, waterTargetDays: 0 },
+      error: null,
+    };
+  }
+
+  const sixtyDaysAgoIso = subDays(new Date(), 60).toISOString();
+  const sevenDaysAgoIso = subDays(new Date(), 7).toISOString();
+
+  const [badgesRes, userBadgesRes, profileRes, planRes, mealsRes, waterRes] = await Promise.all([
+    client.from('badges').select('*'),
+    client.from('user_badges').select('badge_id').eq('user_id', user.id),
+    client.from('profiles').select('*').eq('id', user.id).maybeSingle(),
+    client
+      .from('meal_plans')
+      .select('tolerance_percent')
+      .eq('user_id', user.id)
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle(),
+    client
+      .from('meal_entries')
+      .select('created_at, total_calories, total_protein, total_carbs, total_fat, analyzer_json')
+      .eq('user_id', user.id)
+      .gte('created_at', sixtyDaysAgoIso),
+    client
+      .from('water_logs')
+      .select('created_at, amount_ml')
+      .eq('user_id', user.id)
+      .gte('created_at', sevenDaysAgoIso),
+  ]);
+
+  const badges = (badgesRes.data || []) as any[];
+  const unlockedIds = new Set((userBadgesRes.data || []).map((ub: any) => ub.badge_id));
+  const profile = profileRes.data as any;
+  const tolerancePercent = (planRes.data as any)?.tolerance_percent ?? 7;
+  const meals = (mealsRes.data || []) as any[];
+  const waterLogs = (waterRes.data || []) as any[];
+
+  const evalCtx = { meals, waterLogs, profile, tolerancePercent };
+  const metrics = computeSevenDayTargetMetrics(evalCtx);
+
+  const newlyUnlocked: any[] = [];
+  let addedPoints = 0;
+
+  for (const badge of badges) {
+    if (unlockedIds.has(badge.id)) continue;
+    if (shouldUnlockBadge(badge, evalCtx, metrics)) {
+      const { error: ubErr } = await client.from('user_badges').insert({
+        user_id: user.id,
+        badge_id: badge.id,
+      });
+      if (!ubErr) {
+        await client.from('points_history').insert({
+          user_id: user.id,
+          points: badge.points || 10,
+          reason: `Unlocked badge: ${badge.name}`,
+        });
+        addedPoints += badge.points || 0;
+        newlyUnlocked.push({
+          id: badge.id,
+          name: badge.name,
+          points: badge.points,
+          icon: badge.icon,
+        });
+      }
+    }
+  }
+
+  if (profile && addedPoints > 0) {
+    await client
+      .from('profiles')
+      .update({ total_points: (profile.total_points || 0) + addedPoints })
+      .eq('id', user.id);
+  }
+
+  return {
+    data: {
+      success: true,
+      newlyUnlocked,
+      count: newlyUnlocked.length,
+      calorieTargetDays: metrics.calorieTargetDays,
+      waterTargetDays: metrics.waterTargetDays,
+    },
+    error: null,
+  };
+}
+
+function createConnectedSupabaseClient(): ReturnType<typeof createClient<Database>> {
+  const realClient = createClient<Database>(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+    },
+  });
+
+  const originalInvoke = realClient.functions.invoke.bind(realClient.functions);
+
+  // Enhance functions.invoke so Express /api/analyze-nutrition and Supabase Edge Functions work seamlessly together
+  const enhancedFunctions = Object.assign(
+    Object.create(Object.getPrototypeOf(realClient.functions)),
+    realClient.functions,
+    {
+      invoke: async (fnName: string, options?: any) => {
+        if (fnName === 'analyze-nutrition' || fnName === 'analyze-nutrition-gemini') {
+          try {
+            const resp = await fetch('/api/analyze-nutrition', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(options?.body || {}),
+            });
+            if (resp.ok) {
+              const data = await resp.json();
+              return { data, error: null };
+            }
+          } catch {
+            // Fall through to Supabase Edge Function
+          }
+          return originalInvoke(fnName, options);
+        }
+
+        if (fnName === 'check-badges') {
+          try {
+            const res = await originalInvoke(fnName, options);
+            if (!res.error && res.data && typeof res.data.calorieTargetDays === 'number') {
+              return res;
+            }
+          } catch {
+            // Fall through to direct Supabase table evaluation
+          }
+          return evaluateBadgesViaSupabaseTables(realClient);
+        }
+
+        return originalInvoke(fnName, options);
+      },
+    }
+  );
+
+  return new Proxy(realClient, {
+    get(target, prop, receiver) {
+      if (prop === 'functions') return enhancedFunctions;
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+export const supabase: ReturnType<typeof createClient<Database>> = isSupabaseConfigured
+  ? createConnectedSupabaseClient()
+  : (createMockSupabaseClient() as any);
+
+/**
+ * Safely saves or updates a user's active meal_plans row using valid Postgres UUIDs
+ * (avoids non-UUID composite string IDs that fail PostgreSQL UUID column validation).
+ */
+export async function saveActiveMealPlan(
+  userId: string,
+  payload: {
+    daily_target_calories: number;
+    protein_g: number;
+    carbs_g: number;
+    fat_g: number;
+    tolerance_percent?: number;
+    plan_json: Record<string, any>;
+  }
+) {
+  const { data: existing } = await supabase
+    .from('meal_plans')
+    .select('id')
+    .eq('user_id', userId)
+    .eq('is_active', true)
+    .limit(1)
+    .maybeSingle();
+
+  if (existing?.id) {
+    return supabase
+      .from('meal_plans')
+      .update({
+        daily_target_calories: payload.daily_target_calories,
+        protein_g: payload.protein_g,
+        carbs_g: payload.carbs_g,
+        fat_g: payload.fat_g,
+        tolerance_percent: payload.tolerance_percent ?? 7,
+        plan_json: payload.plan_json,
+      })
+      .eq('id', existing.id)
+      .select()
+      .maybeSingle();
+  }
+
+  return supabase
+    .from('meal_plans')
+    .insert({
+      user_id: userId,
+      is_active: true,
+      daily_target_calories: payload.daily_target_calories,
+      protein_g: payload.protein_g,
+      carbs_g: payload.carbs_g,
+      fat_g: payload.fat_g,
+      tolerance_percent: payload.tolerance_percent ?? 7,
+      plan_json: payload.plan_json,
+    })
+    .select()
+    .maybeSingle();
+}
+
+/**
+ * Returns the authenticated user ID, or DEFAULT_USER.id only in local mode.
+ * Returns null if Supabase is connected and the visitor has not signed in yet.
+ */
+export async function resolveCurrentUserId(): Promise<string | null> {
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (user?.id) return user.id;
+  return isSupabaseConfigured ? null : DEFAULT_USER.id;
+}

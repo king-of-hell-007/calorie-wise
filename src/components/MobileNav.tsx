@@ -1,6 +1,7 @@
 import { LayoutDashboard, Camera, BarChart3, Award, User, Plus, ScanBarcode } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { cn } from '@/lib/utils';
+import { ThemeToggle } from './ThemeToggle';
 
 const navItems = [
   { path: '/dashboard', icon: LayoutDashboard, label: 'Overview' },
@@ -44,6 +45,7 @@ export const DesktopHeader = () => {
       </nav>
 
       <div className="flex items-center gap-2 shrink-0">
+        <ThemeToggle />
         <button
           type="button"
           onClick={() => navigate('/analyze?mode=barcode')}
@@ -88,6 +90,7 @@ export const MobileTopBar = ({ title = 'CalorieWise', subtitle, rightAction }: M
       </div>
 
       <div className="shrink-0 flex items-center gap-1.5">
+        <ThemeToggle compact />
         {rightAction !== undefined ? (
           rightAction
         ) : (

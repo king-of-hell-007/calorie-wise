@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import { DesktopHeader, MobileNav, MobileTopBar } from '@/components/MobileNav';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, resolveCurrentUserId } from '@/integrations/supabase/client';
+import { getCalorieTargetWindow } from '@/lib/nutritionRules';
+import { notifyWaterLogUpdated } from '@/lib/hydrationReminders';
 import { format, subDays, startOfDay } from 'date-fns';
 import { useNavigate } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
@@ -56,14 +58,17 @@ export default function Progress() {
 
   const loadWeeklyData = async () => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
       const { data: profile } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', userId)
-        .single();
+        .maybeSingle();
 
       if (profile) {
         setTargetCalories(profile.target_calories || 2250);
@@ -72,17 +77,18 @@ export default function Progress() {
           carbs: profile.carbs_g || 235,
           fat: profile.fat_g || 72,
         });
-        if ((profile as any).water_goal_ml) {
-          setWaterGoalMl((profile as any).water_goal_ml);
+        if (profile.water_goal_ml) {
+          setWaterGoalMl(profile.water_goal_ml);
         }
       }
 
-      const { data: planData } = await (supabase as any)
+      const { data: planData } = await supabase
         .from('meal_plans')
         .select('*')
         .eq('user_id', userId)
         .eq('is_active', true)
-        .single();
+        .limit(1)
+        .maybeSingle();
 
       if (planData?.tolerance_percent) {
         setTolerancePercent(planData.tolerance_percent);
@@ -99,11 +105,15 @@ export default function Progress() {
 
       if (error) throw error;
 
-      const { data: waterData } = await (supabase as any)
+      const { data: waterData, error: waterError } = await supabase
         .from('water_logs')
         .select('*')
         .eq('user_id', userId)
         .gte('created_at', startIso);
+
+      if (waterError) {
+        console.warn('Error loading water_logs:', waterError.message);
+      }
 
       const grouped: { [key: string]: DailyData } = {};
 
@@ -189,21 +199,34 @@ export default function Progress() {
 
   const handleQuickWater = async (amountMl: number) => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
-      await (supabase as any).from('water_logs').insert({
+      const { error } = await supabase.from('water_logs').insert({
         user_id: userId,
         amount_ml: amountMl,
         label: `Hydration Log (+${amountMl}ml)`,
         created_at: new Date().toISOString(),
       });
 
+      if (error) throw error;
+
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        await supabase.functions.invoke('check-badges', {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        });
+      }
+
       toast({
         title: `Logged +${amountMl} ml water`,
         description: '7-day hydration log updated.',
       });
 
+      notifyWaterLogUpdated();
       await loadWeeklyData();
     } catch (error: any) {
       toast({
@@ -228,8 +251,9 @@ export default function Progress() {
   const avgDailyWater = Math.round(totalWeekWater / Math.max(weeklyData.length, 1));
   const hydrationGoalDays = weeklyData.filter((d) => d.waterMl >= waterGoalMl).length;
 
-  const minOptimalCal = Math.round(targetCalories * (1 - tolerancePercent / 100));
-  const maxOptimalCal = Math.round(targetCalories * (1 + tolerancePercent / 100));
+  const calWin = getCalorieTargetWindow(targetCalories, tolerancePercent);
+  const minOptimalCal = calWin.min;
+  const maxOptimalCal = calWin.max;
   const onTargetDays = activeDays.filter(
     (d) => d.calories >= minOptimalCal && d.calories <= maxOptimalCal
   ).length;
@@ -410,7 +434,7 @@ export default function Progress() {
                                 {day.calories === 0
                                   ? 'No log'
                                   : inZone
-                                  ? 'In ±7% zone'
+                                  ? `In ±${tolerancePercent}% zone`
                                   : day.calories < minOptimalCal
                                   ? 'Under'
                                   : 'Over'}

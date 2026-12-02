@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom';
 import { Droplets, Bell, X, Clock, CheckCircle2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useToast } from '@/hooks/use-toast';
+import { resolveCurrentUserId } from '@/integrations/supabase/client';
 import {
   getHydrationReminderSettings,
   saveHydrationReminderSettings,
@@ -33,10 +34,14 @@ export function HydrationReminderHost() {
   const isAuthOrLanding =
     location.pathname === '/' ||
     location.pathname === '/auth' ||
-    location.pathname === '/onboarding';
+    location.pathname === '/onboarding' ||
+    location.pathname === '/admin';
 
   const showHydrationReminder = useCallback(
     async (options?: { manual?: boolean; customMessage?: string }) => {
+      const userId = await resolveCurrentUserId();
+      if (!userId) return;
+
       const currentSettings = getHydrationReminderSettings();
       if (!options?.manual && !currentSettings.enabled) return;
 
@@ -128,6 +133,9 @@ export function HydrationReminderHost() {
     if (isAuthOrLanding) return;
 
     const evaluateSchedule = async () => {
+      const userId = await resolveCurrentUserId();
+      if (!userId) return;
+
       const current = getHydrationReminderSettings();
       if (!current.enabled) return;
 

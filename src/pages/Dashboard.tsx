@@ -16,7 +16,8 @@ import {
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, resolveCurrentUserId } from '@/integrations/supabase/client';
+import { getCalorieTargetWindow } from '@/lib/nutritionRules';
 import { useToast } from '@/hooks/use-toast';
 import { DesktopHeader, MobileTopBar, MobileNav } from '@/components/MobileNav';
 import { resolveDietaryPreset } from '@/lib/dietaryMacros';
@@ -150,14 +151,17 @@ export default function Dashboard() {
 
   const initializeDashboard = async () => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
       const { data: profileData } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', userId)
-        .single();
+        .maybeSingle();
 
       setProfile(
         (profileData as Profile) || {
@@ -167,22 +171,23 @@ export default function Dashboard() {
           carbs_g: 235,
           fat_g: 72,
           water_goal_ml: 2500,
-          current_streak_days: 6,
-          longest_streak_days: 14,
-          total_points: 105,
+          current_streak_days: 0,
+          longest_streak_days: 0,
+          total_points: 0,
           goal: 'recomposition',
         }
       );
 
-      const { data: planData } = await (supabase as any)
+      const { data: planData } = await supabase
         .from('meal_plans')
         .select('*')
         .eq('user_id', userId)
         .eq('is_active', true)
-        .single();
+        .limit(1)
+        .maybeSingle();
 
       if (planData) {
-        setMealPlan(planData as MealPlan);
+        setMealPlan(planData as unknown as MealPlan);
       }
 
       await loadTodaysJournal(userId);
@@ -219,14 +224,16 @@ export default function Dashboard() {
             description: `+${badge.points} pts credited to your ledger.`,
           });
         }
-        const userId = session.user?.id || 'local-demo-user';
-        const { data: updatedProfile } = await supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', userId)
-          .single();
-        if (updatedProfile) {
-          setProfile(updatedProfile as Profile);
+        const userId = session.user?.id || (await resolveCurrentUserId());
+        if (userId) {
+          const { data: updatedProfile } = await supabase
+            .from('profiles')
+            .select('*')
+            .eq('id', userId)
+            .maybeSingle();
+          if (updatedProfile) {
+            setProfile(updatedProfile as Profile);
+          }
         }
       }
     } catch (error) {
@@ -236,11 +243,8 @@ export default function Dashboard() {
 
   const loadTodaysJournal = async (uid?: string) => {
     try {
-      let userId = uid;
-      if (!userId) {
-        const { data: { user } } = await supabase.auth.getUser();
-        userId = user?.id || 'local-demo-user';
-      }
+      const userId = uid || (await resolveCurrentUserId());
+      if (!userId) return;
 
       const now = new Date();
       const dayStartIso = startOfDay(now).toISOString();
@@ -256,13 +260,17 @@ export default function Dashboard() {
 
       if (mealErr) throw mealErr;
 
-      const { data: waterData } = await (supabase as any)
+      const { data: waterData, error: waterErr } = await supabase
         .from('water_logs')
         .select('*')
         .eq('user_id', userId)
         .gte('created_at', dayStartIso)
         .lte('created_at', dayEndIso)
         .order('created_at', { ascending: false });
+
+      if (waterErr) {
+        console.warn('Error loading water_logs:', waterErr.message);
+      }
 
       const entries = (mealData || []) as MealEntry[];
       const waterEntries = (waterData || []) as WaterLog[];
@@ -293,15 +301,20 @@ export default function Dashboard() {
 
   const handleAddWater = async (amountMl: number, label: string) => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
-      await (supabase as any).from('water_logs').insert({
+      const { error } = await supabase.from('water_logs').insert({
         user_id: userId,
         amount_ml: amountMl,
         label,
         created_at: new Date().toISOString(),
       });
+
+      if (error) throw error;
 
       saveHydrationReminderSettings({
         lastReminderAt: new Date().toISOString(),
@@ -327,12 +340,15 @@ export default function Dashboard() {
 
   const handleDeleteWater = async (waterId: string) => {
     try {
-      await (supabase as any).from('water_logs').delete().eq('id', waterId);
+      const { error } = await supabase.from('water_logs').delete().eq('id', waterId);
+      if (error) throw error;
+
       toast({
         title: 'Hydration entry removed',
         description: 'Daily water intake updated.',
       });
       await loadTodaysJournal();
+      await checkBadges();
       notifyWaterLogUpdated();
     } catch (error: any) {
       toast({
@@ -358,6 +374,7 @@ export default function Dashboard() {
       });
 
       await loadTodaysJournal();
+      await checkBadges();
     } catch (error: any) {
       toast({
         title: 'Could not delete meal',
@@ -394,8 +411,9 @@ export default function Dashboard() {
   const targetF = Math.max(profile.fat_g || 72, 1);
   const waterGoalMl = Math.max(profile.water_goal_ml || mealPlan?.plan_json?.water_goal_ml || 2500, 500);
   const tolerancePct = mealPlan?.tolerance_percent || 7;
-  const minOptimalCal = Math.round(targetCal * (1 - tolerancePct / 100));
-  const maxOptimalCal = Math.round(targetCal * (1 + tolerancePct / 100));
+  const calWin = getCalorieTargetWindow(targetCal, tolerancePct);
+  const minOptimalCal = calWin.min;
+  const maxOptimalCal = calWin.max;
 
   const calorieProgress = Math.min((dailyTotals.calories / targetCal) * 100, 100);
   const proteinProgress = Math.min((dailyTotals.protein / targetP) * 100, 100);
@@ -989,8 +1007,8 @@ export default function Dashboard() {
                               <button
                                 type="button"
                                 onClick={() => handleDeleteWater(w.id)}
-                                title="Remove water entry"
-                                aria-label="Remove water entry"
+                                title={`Remove ${w.label}`}
+                                aria-label={`Remove ${w.label}`}
                                 className="p-1 text-muted-foreground hover:text-destructive transition-colors rounded"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
@@ -1071,9 +1089,10 @@ export default function Dashboard() {
                                     {meal.total_calories} kcal
                                   </span>
                                   <button
+                                    type="button"
                                     onClick={() => handleDeleteMeal(meal.id)}
-                                    title="Remove meal entry"
-                                    aria-label="Remove meal entry"
+                                    title={`Remove ${meal.meal_slot} meal`}
+                                    aria-label={`Remove ${meal.meal_slot} meal`}
                                     className="p-1 text-muted-foreground hover:text-destructive transition-colors rounded-lg hover:bg-secondary flex items-center justify-center"
                                   >
                                     <Trash2 className="w-4 h-4" />

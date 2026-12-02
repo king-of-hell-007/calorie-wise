@@ -92,13 +92,14 @@ serve(async (req) => {
       try {
         console.log(`Attempting with key: ${apiKey.key_name}`)
 
-        // Call Gemini API with vision
+        // Call Gemini API with vision using header authentication
         const geminiResponse = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent?key=${apiKey.key_value}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen:generateContent`,
           {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey.key_value,
             },
             body: JSON.stringify({
               contents: [

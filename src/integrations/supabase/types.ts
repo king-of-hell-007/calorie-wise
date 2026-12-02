@@ -225,8 +225,10 @@ export type Database = {
           sex: Database["public"]["Enums"]["user_sex"] | null
           target_calories: number | null
           tdee: number | null
+          theme_preference: string | null
           total_points: number
           updated_at: string
+          water_goal_ml: number
           weight_kg: number | null
         }
         Insert: {
@@ -259,8 +261,10 @@ export type Database = {
           sex?: Database["public"]["Enums"]["user_sex"] | null
           target_calories?: number | null
           tdee?: number | null
+          theme_preference?: string | null
           total_points?: number
           updated_at?: string
+          water_goal_ml?: number
           weight_kg?: number | null
         }
         Update: {
@@ -293,9 +297,68 @@ export type Database = {
           sex?: Database["public"]["Enums"]["user_sex"] | null
           target_calories?: number | null
           tdee?: number | null
+          theme_preference?: string | null
           total_points?: number
           updated_at?: string
+          water_goal_ml?: number
           weight_kg?: number | null
+        }
+        Relationships: []
+      }
+      hydration_reminder_settings: {
+        Row: {
+          browser_push_enabled: boolean
+          default_amount_ml: number
+          enabled: boolean
+          end_hour: number
+          interval_minutes: number
+          start_hour: number
+          updated_at: string
+          user_id: string
+        }
+        Insert: {
+          browser_push_enabled?: boolean
+          default_amount_ml?: number
+          enabled?: boolean
+          end_hour?: number
+          interval_minutes?: number
+          start_hour?: number
+          updated_at?: string
+          user_id: string
+        }
+        Update: {
+          browser_push_enabled?: boolean
+          default_amount_ml?: number
+          enabled?: boolean
+          end_hour?: number
+          interval_minutes?: number
+          start_hour?: number
+          updated_at?: string
+          user_id?: string
+        }
+        Relationships: []
+      }
+      water_logs: {
+        Row: {
+          amount_ml: number
+          created_at: string
+          id: string
+          label: string
+          user_id: string
+        }
+        Insert: {
+          amount_ml: number
+          created_at?: string
+          id?: string
+          label?: string
+          user_id: string
+        }
+        Update: {
+          amount_ml?: number
+          created_at?: string
+          id?: string
+          label?: string
+          user_id?: string
         }
         Relationships: []
       }

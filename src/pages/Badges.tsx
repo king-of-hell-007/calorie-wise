@@ -4,7 +4,9 @@ import { DesktopHeader, MobileTopBar, MobileNav } from '@/components/MobileNav';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, resolveCurrentUserId } from '@/integrations/supabase/client';
+import { getCalorieTargetWindow } from '@/lib/nutritionRules';
+import { notifyWaterLogUpdated } from '@/lib/hydrationReminders';
 import { useToast } from '@/hooks/use-toast';
 import {
   Award,
@@ -24,6 +26,7 @@ type BadgeRule = {
   days?: number;
   macro?: string;
   flag?: string;
+  target_ml?: number;
   amount_ml?: number;
 };
 
@@ -74,6 +77,8 @@ export default function Badges() {
   const [sevenDayBreakdown, setSevenDayBreakdown] = useState<DayStreakItem[]>([]);
   const [mealCountTotal, setMealCountTotal] = useState<number>(0);
   const [currentStreakDays, setCurrentStreakDays] = useState<number>(0);
+  const [todayMacros, setTodayMacros] = useState({ protein: 0, carbs: 0, fat: 0 });
+  const [targetMacros, setTargetMacros] = useState({ protein: 150, carbs: 235, fat: 72 });
   const [filter, setFilter] = useState<BadgeFilter>('all');
   const [loading, setLoading] = useState(true);
   const [submittingAction, setSubmittingAction] = useState<string | null>(null);
@@ -84,8 +89,11 @@ export default function Badges() {
 
   const loadBadgesAndStreaks = async () => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
       const { data: { session } } = await supabase.auth.getSession();
       if (session) {
@@ -107,12 +115,21 @@ export default function Badges() {
         .from('profiles')
         .select('*')
         .eq('id', userId)
-        .single();
+        .maybeSingle();
+
+      const { data: planData } = await supabase
+        .from('meal_plans')
+        .select('tolerance_percent')
+        .eq('user_id', userId)
+        .eq('is_active', true)
+        .limit(1)
+        .maybeSingle();
 
       const tCal = Math.max(Number(profileData?.target_calories) || 2250, 1200);
-      const wGoal = Math.max(Number((profileData as any)?.water_goal_ml) || 2500, 1000);
-      const minCal = Math.round(tCal * 0.72);
-      const maxCal = Math.round(tCal * 1.15);
+      const wGoal = Math.max(Number(profileData?.water_goal_ml) || 2500, 1000);
+      const calWindow = getCalorieTargetWindow(tCal, Number(planData?.tolerance_percent) || 7);
+      const minCal = calWindow.min;
+      const maxCal = calWindow.max;
 
       setTargetCalories(tCal);
       setMinCalTarget(minCal);
@@ -120,6 +137,11 @@ export default function Badges() {
       setWaterGoalMl(wGoal);
       setTotalPoints(Number(profileData?.total_points) || 0);
       setCurrentStreakDays(Number(profileData?.current_streak_days) || 0);
+      setTargetMacros({
+        protein: Math.max(Number(profileData?.protein_g) || 150, 1),
+        carbs: Math.max(Number(profileData?.carbs_g) || 235, 1),
+        fat: Math.max(Number(profileData?.fat_g) || 72, 1),
+      });
 
       const { data: badges, error: badgesError } = await supabase
         .from('badges')
@@ -152,12 +174,24 @@ export default function Badges() {
 
       const { data: allMeals } = await supabase
         .from('meal_entries')
-        .select('id, created_at, total_calories')
+        .select('id, created_at, total_calories, total_protein, total_carbs, total_fat')
         .eq('user_id', userId);
 
       setMealCountTotal((allMeals || []).length);
 
-      const { data: recentWater } = await (supabase as any)
+      const todayStartMs = startOfDay(now).getTime();
+      const todayEndMs = endOfDay(now).getTime();
+      const todaysMealsList = (allMeals || []).filter((m: any) => {
+        const t = new Date(m.created_at).getTime();
+        return t >= todayStartMs && t <= todayEndMs;
+      });
+      setTodayMacros({
+        protein: todaysMealsList.reduce((s: number, m: any) => s + (Number(m.total_protein) || 0), 0),
+        carbs: todaysMealsList.reduce((s: number, m: any) => s + (Number(m.total_carbs) || 0), 0),
+        fat: todaysMealsList.reduce((s: number, m: any) => s + (Number(m.total_fat) || 0), 0),
+      });
+
+      const { data: recentWater } = await supabase
         .from('water_logs')
         .select('id, created_at, amount_ml')
         .eq('user_id', userId)
@@ -210,21 +244,27 @@ export default function Badges() {
     const remainingMl = Math.max(waterGoalMl - (todayEntry?.waterMl || 0), 250);
     setSubmittingAction('water');
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
-      await (supabase as any).from('water_logs').insert({
+      const { error } = await supabase.from('water_logs').insert({
         user_id: userId,
         amount_ml: remainingMl,
         label: `Hydration Goal Completion (+${remainingMl}ml)`,
         created_at: new Date().toISOString(),
       });
 
+      if (error) throw error;
+
       toast({
         title: `Logged +${remainingMl} ml water`,
         description: 'Daily hydration target reached! Checking 7-day streak milestone...',
       });
 
+      notifyWaterLogUpdated();
       await loadBadgesAndStreaks();
     } catch (error: any) {
       toast({
@@ -244,14 +284,17 @@ export default function Badges() {
 
     setSubmittingAction('calories');
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
       const protein = Math.round((neededCal * 0.3) / 4);
       const carbs = Math.round((neededCal * 0.4) / 4);
       const fat = Math.round((neededCal * 0.3) / 9);
 
-      await supabase.from('meal_entries').insert({
+      const { error } = await supabase.from('meal_entries').insert({
         user_id: userId,
         meal_slot: 'dinner',
         total_calories: neededCal,
@@ -275,7 +318,9 @@ export default function Badges() {
           suggestions: [],
         },
         created_at: new Date().toISOString(),
-      } as any);
+      });
+
+      if (error) throw error;
 
       toast({
         title: `Logged Dinner (+${neededCal} kcal)`,
@@ -332,10 +377,24 @@ export default function Badges() {
         return { percent: pct, label: `${current} / ${target} day streak` };
       }
       case 'daily_water': {
-        const target = rule.amount_ml || waterGoalMl;
+        const target = rule.target_ml || rule.amount_ml || waterGoalMl;
         const current = Math.min(todayItem?.waterMl || 0, target);
         const pct = Math.min(Math.round((current / target) * 100), 100);
         return { percent: pct, label: `${current} / ${target} ml today` };
+      }
+      case 'daily_macro': {
+        const macroKey = rule.macro === 'carbs' ? 'carbs' : rule.macro === 'fat' ? 'fat' : 'protein';
+        const target = targetMacros[macroKey];
+        const current = Math.min(todayMacros[macroKey], target);
+        const pct = Math.min(Math.round((current / target) * 100), 100);
+        return { percent: pct, label: `${todayMacros[macroKey]}g / ${target}g ${macroKey} today` };
+      }
+      case 'daily_flag': {
+        const hasTodayCal = (todayItem?.calories || 0) > 0;
+        return {
+          percent: hasTodayCal ? 50 : 0,
+          label: hasTodayCal ? 'Log meals within low-sugar target' : 'Log a meal today to begin',
+        };
       }
       case 'consistency':
       case 'perfect_week': {
@@ -344,7 +403,7 @@ export default function Badges() {
         return { percent: pct, label: `${calorieHitCount} / ${target} days on target` };
       }
       default:
-        return { percent: 50, label: 'In Progress' };
+        return { percent: 0, label: 'Not started' };
     }
   };
 
@@ -372,8 +431,18 @@ export default function Badges() {
     );
   }
 
-  const calorieBadgeUnlocked = Boolean(getUnlockDate('badge-10'));
-  const waterBadgeUnlocked = Boolean(getUnlockDate('badge-11'));
+  const calorieStreakBadge = allBadges.find(
+    (b) => b.rule_json?.type === 'calorie_target_streak'
+  );
+  const waterStreakBadge = allBadges.find(
+    (b) => b.rule_json?.type === 'water_target_streak'
+  );
+  const calorieBadgeUnlocked = Boolean(
+    calorieStreakBadge && getUnlockDate(calorieStreakBadge.id)
+  );
+  const waterBadgeUnlocked = Boolean(
+    waterStreakBadge && getUnlockDate(waterStreakBadge.id)
+  );
 
   return (
     <div className="min-h-screen w-full max-w-full overflow-x-hidden bg-background pb-20 md:pb-12">

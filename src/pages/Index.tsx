@@ -2,6 +2,7 @@ import { useNavigate, Link } from 'react-router-dom';
 import { Button } from '@/components/ui/button';
 import heroImage from '@/assets/hero-nutrition.jpg';
 import { ArrowRight, Camera, TrendingUp, CheckCircle2 } from 'lucide-react';
+import { ThemeToggle } from '@/components/ThemeToggle';
 
 export default function Index() {
   const navigate = useNavigate();
@@ -35,7 +36,8 @@ export default function Index() {
           </Link>
         </nav>
 
-        <div className="flex items-center gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <ThemeToggle />
           <Button
             onClick={() => navigate('/dashboard')}
             size="sm"

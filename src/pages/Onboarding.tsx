@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Textarea } from '@/components/ui/textarea';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, saveActiveMealPlan } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
 import {
   DIETARY_PRESETS,
@@ -60,7 +60,7 @@ export default function Onboarding() {
         .from('profiles')
         .select('*')
         .eq('id', session.user.id)
-        .single();
+        .maybeSingle();
 
       if (profile) {
         setData({
@@ -187,24 +187,20 @@ export default function Onboarding() {
 
       if (error) throw error;
 
-      await (supabase as any).from('meal_plans').upsert(
-        {
-          id: `${user.id}-plan-active`,
-          user_id: user.id,
-          is_active: true,
-          daily_target_calories: targetCalories,
-          protein_g: proteinG,
-          carbs_g: carbG,
-          fat_g: fatG,
-          tolerance_percent: 7,
-          plan_json: {
-            meals_per_day: 3,
-            snacks_allowed: true,
-            water_goal_ml: waterGoalMl,
-          },
+      const { error: planError } = await saveActiveMealPlan(user.id, {
+        daily_target_calories: targetCalories,
+        protein_g: proteinG,
+        carbs_g: carbG,
+        fat_g: fatG,
+        tolerance_percent: 7,
+        plan_json: {
+          meals_per_day: 3,
+          snacks_allowed: true,
+          water_goal_ml: waterGoalMl,
+          dietary_preference: preset.id,
         },
-        { onConflict: 'id' }
-      );
+      });
+      if (planError) throw planError;
 
       toast({
         title: 'Metabolic targets saved',
@@ -363,17 +359,19 @@ export default function Onboarding() {
               </div>
             )}
 
-            {step === 5 && bmi && (
+            {step === 5 && (bmi || (data.weight_kg && data.height_cm)) && (() => {
+              const effectiveBmi = bmi ?? calculateBMI(data.weight_kg!, data.height_cm!);
+              return (
               <div className="space-y-5">
                 <div className="p-4 bg-secondary/50 rounded-xl border border-border flex items-center justify-between">
                   <div>
                     <p className="text-xs text-muted-foreground">Calculated BMI</p>
                     <p className="text-sm font-medium text-foreground mt-0.5">
-                      {getBMICategory(bmi).category}
+                      {getBMICategory(effectiveBmi).category}
                     </p>
                   </div>
-                  <p className={`text-2xl font-bold font-mono tabular-nums ${getBMICategory(bmi).color}`}>
-                    {bmi.toFixed(1)}
+                  <p className={`text-2xl font-bold font-mono tabular-nums ${getBMICategory(effectiveBmi).color}`}>
+                    {effectiveBmi.toFixed(1)}
                   </p>
                 </div>
 
@@ -425,7 +423,8 @@ export default function Onboarding() {
                   )}
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {step === 6 && (
               <div className="space-y-5">

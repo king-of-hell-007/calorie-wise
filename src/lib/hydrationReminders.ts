@@ -1,4 +1,4 @@
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, resolveCurrentUserId, isSupabaseConfigured } from '@/integrations/supabase/client';
 import { startOfDay, endOfDay } from 'date-fns';
 
 export type HydrationReminderSettings = {
@@ -55,6 +55,31 @@ export function saveHydrationReminderSettings(
   window.dispatchEvent(
     new CustomEvent('cw:reminder-settings-updated', { detail: updated })
   );
+
+  // Best-effort background sync to Supabase when connected and authenticated
+  if (isSupabaseConfigured) {
+    resolveCurrentUserId()
+      .then((userId) => {
+        if (!userId) return;
+        return supabase.from('hydration_reminder_settings').upsert(
+          {
+            user_id: userId,
+            enabled: updated.enabled,
+            interval_minutes: updated.intervalMinutes,
+            start_hour: updated.startHour,
+            end_hour: updated.endHour,
+            browser_push_enabled: updated.browserPushEnabled,
+            default_amount_ml: updated.defaultAmountMl,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id' }
+        );
+      })
+      .catch(() => {
+        // local storage remains authoritative if table migration isn't applied yet
+      });
+  }
+
   return updated;
 }
 
@@ -78,24 +103,33 @@ export async function getTodayHydrationSnapshot(): Promise<{
   progressPct: number;
   lastDrinkAt: string | null;
 }> {
-  const { data: { user } } = await supabase.auth.getUser();
-  const userId = user?.id || 'local-demo-user';
+  const userId = await resolveCurrentUserId();
+  if (!userId) {
+    return {
+      userId: '',
+      todayWaterMl: 0,
+      waterGoalMl: 2500,
+      remainingMl: 2500,
+      progressPct: 0,
+      lastDrinkAt: null,
+    };
+  }
 
   const { data: profileData } = await supabase
     .from('profiles')
     .select('water_goal_ml')
     .eq('id', userId)
-    .single();
+    .maybeSingle();
 
-  const waterGoalMl = Math.max(Number((profileData as any)?.water_goal_ml) || 2500, 500);
+  const waterGoalMl = Math.max(Number(profileData?.water_goal_ml) || 2500, 500);
 
   const now = new Date();
   const dayStartIso = startOfDay(now).toISOString();
   const dayEndIso = endOfDay(now).toISOString();
 
-  const { data: waterData } = await (supabase as any)
+  const { data: waterData } = await supabase
     .from('water_logs')
-    .select('*')
+    .select('amount_ml, created_at')
     .eq('user_id', userId)
     .gte('created_at', dayStartIso)
     .lte('created_at', dayEndIso)
@@ -126,15 +160,21 @@ export async function logWaterFromReminder(
   remainingMl: number;
   newlyUnlockedBadges: Array<{ name: string; points: number }>;
 }> {
-  const { data: { user } } = await supabase.auth.getUser();
-  const userId = user?.id || 'local-demo-user';
+  const userId = await resolveCurrentUserId();
+  if (!userId) {
+    throw new Error('Please sign in to log water intake.');
+  }
 
-  await (supabase as any).from('water_logs').insert({
+  const { error: insertError } = await supabase.from('water_logs').insert({
     user_id: userId,
     amount_ml: amountMl,
     label,
     created_at: new Date().toISOString(),
   });
+
+  if (insertError) {
+    throw insertError;
+  }
 
   // Reset snooze & update lastReminderAt so we don't immediately nag after logging water
   saveHydrationReminderSettings({

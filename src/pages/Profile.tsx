@@ -4,7 +4,7 @@ import { DesktopHeader, MobileTopBar, MobileNav } from '@/components/MobileNav';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, saveActiveMealPlan, resolveCurrentUserId } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
 import {
   DIETARY_PRESETS,
@@ -25,7 +25,15 @@ import {
   UtensilsCrossed,
   CheckCircle2,
   Bell,
+  Sun,
+  Moon,
+  Monitor,
 } from 'lucide-react';
+import { useTheme } from 'next-themes';
+import {
+  syncThemePreferenceToBackend,
+  type ThemePreference,
+} from '@/lib/themePreference';
 import {
   getHydrationReminderSettings,
   saveHydrationReminderSettings,
@@ -77,6 +85,7 @@ type MealPlanData = {
 export default function Profile() {
   const navigate = useNavigate();
   const { toast } = useToast();
+  const { theme, setTheme } = useTheme();
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [mealPlan, setMealPlan] = useState<MealPlanData | null>(null);
   const [quickWeight, setQuickWeight] = useState<string>('');
@@ -96,16 +105,23 @@ export default function Profile() {
 
   const loadProfile = async () => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
       const { data, error } = await supabase
         .from('profiles')
         .select('*')
         .eq('id', userId)
-        .single();
+        .maybeSingle();
 
       if (error) throw error;
+      if (!data) {
+        navigate('/onboarding');
+        return;
+      }
       const prof = data as ProfileData;
       setProfile(prof);
 
@@ -119,22 +135,26 @@ export default function Profile() {
       const preset = resolveDietaryPreset(prof?.dietary_preferences);
       setSelectedDiet(preset.id);
 
+      let loadedNotes = '';
       if (prof?.dietary_preferences && prof.dietary_preferences.includes('—')) {
         const parts = prof.dietary_preferences.split('—');
-        setDietaryNotes(parts.slice(1).join('—').trim());
+        loadedNotes = parts.slice(1).join('—').trim();
+        setDietaryNotes(loadedNotes);
       }
 
-      const { data: planRow } = await (supabase as any)
+      const { data: planRow } = await supabase
         .from('meal_plans')
         .select('*')
         .eq('user_id', userId)
         .eq('is_active', true)
-        .single();
+        .limit(1)
+        .maybeSingle();
 
       if (planRow) {
-        setMealPlan(planRow as MealPlanData);
-        if (planRow.plan_json?.dietary_notes && !dietaryNotes) {
-          setDietaryNotes(planRow.plan_json.dietary_notes);
+        setMealPlan(planRow as unknown as MealPlanData);
+        const planJson = planRow.plan_json as any;
+        if (planJson?.dietary_notes && !loadedNotes) {
+          setDietaryNotes(planJson.dietary_notes);
         }
       }
     } catch (error: any) {
@@ -176,26 +196,23 @@ export default function Profile() {
       if (error) throw error;
 
       const waterGoal = profile.water_goal_ml || 2500;
-      await (supabase as any).from('meal_plans').upsert(
-        {
-          id: mealPlan?.id || `${profile.id}-plan-active`,
-          user_id: profile.id,
-          is_active: true,
-          daily_target_calories: targetCalories,
-          protein_g,
-          carbs_g,
-          fat_g,
-          tolerance_percent: mealPlan?.tolerance_percent || 7,
-          plan_json: {
-            meals_per_day: 3,
-            snacks_allowed: true,
-            water_goal_ml: waterGoal,
-            dietary_preference: preset.id,
-            dietary_notes: notesToSave,
-          },
+      const { data: savedPlan } = await saveActiveMealPlan(profile.id, {
+        daily_target_calories: targetCalories,
+        protein_g,
+        carbs_g,
+        fat_g,
+        tolerance_percent: mealPlan?.tolerance_percent || 7,
+        plan_json: {
+          meals_per_day: 3,
+          snacks_allowed: true,
+          water_goal_ml: waterGoal,
+          dietary_preference: preset.id,
+          dietary_notes: notesToSave,
         },
-        { onConflict: 'id' }
-      );
+      });
+      if (savedPlan) {
+        setMealPlan(savedPlan as unknown as MealPlanData);
+      }
 
       setProfile({ ...profile, ...updatedFields });
 
@@ -269,33 +286,39 @@ export default function Profile() {
         water_goal_ml: newWaterGoal,
       };
 
-      const { error } = await supabase
+      let { error } = await supabase
         .from('profiles')
-        .update(updatedFields as any)
+        .update(updatedFields)
         .eq('id', profile.id);
+
+      if (error && /water_goal_ml/i.test(error.message || '')) {
+        const { water_goal_ml: _ignored, ...legacyFields } = updatedFields;
+        const retry = await supabase
+          .from('profiles')
+          .update(legacyFields)
+          .eq('id', profile.id);
+        error = retry.error;
+      }
 
       if (error) throw error;
 
-      await (supabase as any).from('meal_plans').upsert(
-        {
-          id: mealPlan?.id || `${profile.id}-plan-active`,
-          user_id: profile.id,
-          is_active: true,
-          daily_target_calories: targetCalories,
-          protein_g: proteinG,
-          carbs_g: carbsG,
-          fat_g: fatG,
-          tolerance_percent: mealPlan?.tolerance_percent || 7,
-          plan_json: {
-            meals_per_day: 3,
-            snacks_allowed: true,
-            water_goal_ml: newWaterGoal,
-            dietary_preference: preset.id,
-            dietary_notes: dietaryNotes.trim(),
-          },
+      const { data: savedPlan } = await saveActiveMealPlan(profile.id, {
+        daily_target_calories: targetCalories,
+        protein_g: proteinG,
+        carbs_g: carbsG,
+        fat_g: fatG,
+        tolerance_percent: mealPlan?.tolerance_percent || 7,
+        plan_json: {
+          meals_per_day: 3,
+          snacks_allowed: true,
+          water_goal_ml: newWaterGoal,
+          dietary_preference: preset.id,
+          dietary_notes: dietaryNotes.trim(),
         },
-        { onConflict: 'id' }
-      );
+      });
+      if (savedPlan) {
+        setMealPlan(savedPlan as unknown as MealPlanData);
+      }
 
       setProfile({ ...profile, ...updatedFields });
       toast({
@@ -780,6 +803,49 @@ export default function Profile() {
                   <span className="font-mono tabular-nums font-semibold text-foreground text-right">
                     {profile.current_streak_days || 0}d active · {profile.longest_streak_days || 0}d best · {profile.total_points || 0} pts
                   </span>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-2 border-t border-border">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-muted-foreground">Appearance Theme</span>
+                  <span className="text-[11px] text-muted-foreground capitalize">
+                    {theme || 'system'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-2" role="group" aria-label="Appearance theme">
+                  {(
+                    [
+                      { value: 'light', label: 'Light', Icon: Sun },
+                      { value: 'dark', label: 'Dark', Icon: Moon },
+                      { value: 'system', label: 'System', Icon: Monitor },
+                    ] as const
+                  ).map(({ value, label, Icon }) => {
+                    const isActive = (theme || 'system') === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => {
+                          setTheme(value);
+                          void syncThemePreferenceToBackend(value as ThemePreference);
+                          toast({
+                            title: `Appearance set to ${label}`,
+                            description: 'Your theme preference is saved and synced to your profile.',
+                          });
+                        }}
+                        className={`inline-flex items-center justify-center gap-1.5 h-9 px-2.5 rounded-lg border text-xs font-medium transition-colors ${
+                          isActive
+                            ? 'border-primary bg-primary/10 text-primary font-semibold'
+                            : 'border-border bg-secondary/40 text-muted-foreground hover:text-foreground hover:border-primary/40'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5 shrink-0" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 

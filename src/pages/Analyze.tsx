@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ImageUpload } from '@/components/ImageUpload';
 import { NutritionResults } from '@/components/NutritionResults';
 import { DesktopHeader, MobileTopBar, MobileNav } from '@/components/MobileNav';
-import { supabase } from '@/integrations/supabase/client';
+import { supabase, resolveCurrentUserId } from '@/integrations/supabase/client';
+import { notifyWaterLogUpdated } from '@/lib/hydrationReminders';
 import { useToast } from '@/hooks/use-toast';
 import {
   Camera,
@@ -135,6 +136,7 @@ function getDefaultMealSlot(): MealSlot {
 }
 
 export default function Analyze() {
+  const navigate = useNavigate();
   const { toast } = useToast();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialModeParam = searchParams.get('mode');
@@ -266,31 +268,20 @@ export default function Analyze() {
         return;
       }
 
-      // 2. Try OpenFoodFacts public API for arbitrary numeric barcodes
+      // 2. Try server-side OpenFoodFacts barcode proxy for arbitrary numeric barcodes
       if (/^\d{8,14}$/.test(code)) {
         try {
-          const resp = await fetch(
-            `https://world.openfoodfacts.org/api/v2/product/${encodeURIComponent(code)}.json`
-          );
+          const resp = await fetch(`/api/barcode/${encodeURIComponent(code)}`);
           if (resp.ok) {
             const json = await resp.json();
-            if (json.status === 1 && json.product) {
+            if (json?.found && json?.product) {
               const p = json.product;
-              const nutriments = p.nutriments || {};
-              const cal = Math.round(
-                Number(nutriments['energy-kcal_serving'] ?? nutriments['energy-kcal_100g'] ?? 210)
-              );
-              const pro = Math.round(
-                Number(nutriments.proteins_serving ?? nutriments.proteins_100g ?? 12)
-              );
-              const carb = Math.round(
-                Number(nutriments.carbohydrates_serving ?? nutriments.carbohydrates_100g ?? 24)
-              );
-              const fatVal = Math.round(
-                Number(nutriments.fat_serving ?? nutriments.fat_100g ?? 7)
-              );
-              const prodName = p.product_name || `Packaged Food (UPC ${code})`;
-              const servingSize = p.serving_size || '100g serving';
+              const cal = Math.max(0, Math.round(Number(p.calories) || 0));
+              const pro = Math.max(0, Math.round(Number(p.protein) || 0));
+              const carb = Math.max(0, Math.round(Number(p.carbs) || 0));
+              const fatVal = Math.max(0, Math.round(Number(p.fat) || 0));
+              const prodName = p.name || `Packaged Food (UPC ${code})`;
+              const servingSize = p.quantity || '100g serving';
 
               const offData: NutritionData = {
                 status: 'success',
@@ -315,9 +306,9 @@ export default function Analyze() {
                 flags: pro >= 20 ? ['high_protein'] : [],
               };
 
-              setImageUrl(p.image_front_small_url || '');
+              setImageUrl(p.imageUrl || '');
               setNutritionData(offData);
-              await persistMealData(offData, p.image_front_small_url || '');
+              await persistMealData(offData, p.imageUrl || '');
               return;
             }
           }
@@ -361,14 +352,22 @@ export default function Analyze() {
   };
 
   const persistMealData = async (data: NutritionData, imgUrl = '') => {
-    const { data: { user } } = await supabase.auth.getUser();
-    const userId = user?.id || 'local-demo-user';
+    const userId = await resolveCurrentUserId();
+    if (!userId) {
+      toast({
+        title: 'Sign in required',
+        description: 'Please sign in to save meals to your nutrition journal.',
+        variant: 'destructive',
+      });
+      navigate('/auth');
+      return;
+    }
 
-    await supabase.from('meal_entries').insert([
+    const { error: mealError } = await supabase.from('meal_entries').insert([
       {
         user_id: userId,
         meal_slot: mealSlot,
-        image_url: imgUrl,
+        image_url: imgUrl || null,
         analyzer_json: data,
         total_calories: data.total.calories,
         total_protein: data.total.protein,
@@ -379,17 +378,23 @@ export default function Analyze() {
       },
     ]);
 
-    await supabase.from('points_history').insert({
+    if (mealError) throw mealError;
+
+    const { error: pointsError } = await supabase.from('points_history').insert({
       user_id: userId,
       points: 10,
       reason: `Logged ${mealSlot}: ${data.food?.[0]?.name || 'Meal'}`,
     });
 
+    if (pointsError) {
+      console.warn('Could not write points_history entry:', pointsError.message);
+    }
+
     const { data: profile } = await supabase
       .from('profiles')
       .select('total_points, current_streak_days, longest_streak_days, last_log_date')
       .eq('id', userId)
-      .single();
+      .maybeSingle();
 
     if (profile) {
       const todayStr = format(new Date(), 'yyyy-MM-dd');
@@ -402,7 +407,7 @@ export default function Analyze() {
         nextStreak = Math.max(nextStreak, 1);
       }
 
-      await supabase
+      const { error: profileError } = await supabase
         .from('profiles')
         .update({
           total_points: (profile.total_points || 0) + 10,
@@ -411,13 +416,17 @@ export default function Analyze() {
           last_log_date: todayStr,
         })
         .eq('id', userId);
+
+      if (profileError) {
+        console.warn('Could not update profile streak/points:', profileError.message);
+      }
     }
 
-    const { data: badgeData } = await supabase.functions.invoke('check-badges', {
-      headers: {
-        Authorization: `Bearer ${(await supabase.auth.getSession()).data.session?.access_token}`,
-      },
-    });
+    const { data: { session } } = await supabase.auth.getSession();
+    const invokeOpts = session?.access_token
+      ? { headers: { Authorization: `Bearer ${session.access_token}` } }
+      : undefined;
+    const { data: badgeData } = await supabase.functions.invoke('check-badges', invokeOpts);
 
     if (badgeData?.newlyUnlocked?.length > 0) {
       const badge = badgeData.newlyUnlocked[0];
@@ -435,21 +444,29 @@ export default function Analyze() {
 
   const handleQuickWaterLog = async (amountMl: number) => {
     try {
-      const { data: { user } } = await supabase.auth.getUser();
-      const userId = user?.id || 'local-demo-user';
+      const userId = await resolveCurrentUserId();
+      if (!userId) {
+        navigate('/auth');
+        return;
+      }
 
-      await (supabase as any).from('water_logs').insert({
+      const { error } = await supabase.from('water_logs').insert({
         user_id: userId,
         amount_ml: amountMl,
         label: `Hydration (+${amountMl}ml)`,
         created_at: new Date().toISOString(),
       });
 
-      await supabase.functions.invoke('check-badges', {
-        headers: {
-          Authorization: `Bearer ${(await supabase.auth.getSession()).data.session?.access_token}`,
-        },
-      });
+      if (error) throw error;
+
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.access_token) {
+        await supabase.functions.invoke('check-badges', {
+          headers: { Authorization: `Bearer ${session.access_token}` },
+        });
+      }
+
+      notifyWaterLogUpdated();
 
       toast({
         title: `Logged +${amountMl} ml water`,
@@ -538,9 +555,17 @@ export default function Analyze() {
       flags: pNum >= 30 ? ['high_protein', 'low_sugar'] : ['low_sugar'],
     };
 
-    setImageUrl('');
-    setNutritionData(manualData);
-    await persistMealData(manualData);
+    try {
+      setImageUrl('');
+      setNutritionData(manualData);
+      await persistMealData(manualData);
+    } catch (error: any) {
+      toast({
+        title: 'Could not save meal entry',
+        description: error.message || 'Please try again.',
+        variant: 'destructive',
+      });
+    }
   };
 
   const handlePresetLog = async (preset: (typeof QUICK_PRESETS)[number]) => {
@@ -566,9 +591,17 @@ export default function Analyze() {
       flags: preset.protein >= 25 ? ['high_protein', 'low_sugar'] : ['low_sugar'],
     };
 
-    setImageUrl('');
-    setNutritionData(presetData);
-    await persistMealData(presetData);
+    try {
+      setImageUrl('');
+      setNutritionData(presetData);
+      await persistMealData(presetData);
+    } catch (error: any) {
+      toast({
+        title: 'Could not save preset meal',
+        description: error.message || 'Please try again.',
+        variant: 'destructive',
+      });
+    }
   };
 
   const handleReset = () => {

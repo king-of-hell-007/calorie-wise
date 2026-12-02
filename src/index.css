@@ -173,3 +173,33 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* High-contrast dark mode accent tuning for hydration & status highlights */
+.dark .text-blue-600 {
+  color: hsl(213 94% 68%);
+}
+
+.dark .hover\:text-blue-600:hover {
+  color: hsl(213 94% 72%);
+}
+
+.dark .bg-blue-600\/10 {
+  background-color: hsl(213 94% 68% / 0.16);
+}
+
+.dark .hover\:bg-blue-600\/10:hover {
+  background-color: hsl(213 94% 68% / 0.22);
+}
+
+.dark .border-blue-600\/30,
+.dark .border-blue-600\/35,
+.dark .border-blue-600\/40 {
+  border-color: hsl(213 94% 68% / 0.38);
+}
+
+.dark .hover\:border-blue-600:hover {
+  border-color: hsl(213 94% 68%);
+}
+
+.dark .text-amber-600 {
+  color: hsl(43 96% 62%);
+}
